@@ -8,6 +8,7 @@ from email.mime.application import MIMEApplication
 from email.utils import formatdate, make_msgid, parseaddr, formataddr
 from email.header import Header
 from datetime import datetime
+from typing import Optional, Any
 
 def build_smtp_message(
     cfg: dict,
@@ -398,7 +399,12 @@ class NotificationManager:
 
         # Determine public URL of the receipt PDF
         receipt_filename = os.path.basename(receipt_pdf_path)
-        public_pdf_url = f"http://127.0.0.1:8000/static/receipts/{receipt_filename}"
+        try:
+            from security import create_access_token
+            receipt_token = create_access_token({"sub": f"unit-{unit_id}", "role": "owner", "unit_id": str(unit_id)})
+            public_pdf_url = f"http://127.0.0.1:8000/static/receipts/{receipt_filename}?token={receipt_token}"
+        except Exception:
+            public_pdf_url = f"http://127.0.0.1:8000/static/receipts/{receipt_filename}"
 
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -790,5 +796,175 @@ Puede descargar su recibo en PDF aquí: {public_pdf_url}"""
             else:
                 NotificationManager._dispatch_receipt_notifications(sm, email_tasks, wa_tasks, cfg)
 
+        return results
+
+    @staticmethod
+    def preview_payment_reminders(
+        sm,
+        reminder_type: str = "preventive",
+        specific_unit: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        cfg = sm.config
+        condo_name = cfg.get("condo_name", "Condominio Casales San Pedro")
+        condo_ruc = cfg.get("condo_ruc", "1790012345001")
+        currency = cfg.get("currency", "$")
+        late_fee_day = cfg.get("late_fee_day", 15)
+        recipient_type = cfg.get("receipt_recipient_type", "inquilino")
+
+        previews = []
+        all_units = sm.data.get("units", [])
+
+        if reminder_type == "preventive":
+            now_month_idx = datetime.now().month - 1
+            months = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+            cur_month = months[now_month_idx]
+            cur_year = datetime.now().year
+
+            for u in all_units:
+                u_id = str(u["id"])
+                if specific_unit and u_id != str(specific_unit):
+                    continue
+
+                pending_aliquot = next((
+                    a for a in sm.data.get("aliquots", [])
+                    if str(a.get("unit")) == u_id and a.get("status") == "Pendiente" and a.get("month") == cur_month and a.get("year") == cur_year
+                ), None)
+                if not pending_aliquot:
+                    pending_aliquot = next((
+                        a for a in sm.data.get("aliquots", [])
+                        if str(a.get("unit")) == u_id and a.get("status") == "Pendiente"
+                    ), None)
+
+                if pending_aliquot:
+                    name = u.get("tenant") if (recipient_type == "inquilino" and u.get("tenant")) else u.get("owner", "Residente")
+                    role = "Inquilino" if (recipient_type == "inquilino" and u.get("tenant")) else "Propietario"
+                    email = u.get("email", "")
+                    phone = u.get("phone1") or u.get("phone2", "")
+                    amount = pending_aliquot.get("amount", 70.0)
+                    a_month = pending_aliquot.get("month", cur_month)
+                    a_year = pending_aliquot.get("year", cur_year)
+
+                    subject = f"Recordatorio Preventivo: Pago de Alícuota {a_month} {a_year} - {condo_name}"
+                    message_text = (
+                        f"Estimado(a) {name} ({role} Depto {u_id}):\n"
+                        f"Le recordamos que la alícuota de {a_month} {a_year} por un valor de {currency}{amount:.2f} se encuentra pendiente.\n"
+                        f"La fecha máxima de pago sin recargo es el día {late_fee_day} de este mes.\n\n"
+                        f"Cuentas bancarias: Banco Pichincha Cta. Corriente | Titular: {condo_name} (RUC: {condo_ruc})."
+                    )
+
+                    previews.append({
+                        "unit": u_id,
+                        "recipient": f"{name} ({role})",
+                        "email": email,
+                        "phone": phone,
+                        "amount": amount,
+                        "month": f"{a_month} {a_year}",
+                        "reminder_type": "preventive",
+                        "subject": subject,
+                        "message_text": message_text
+                    })
+
+        elif reminder_type == "overdue":
+            debtors = sm.get_debtors()
+            for d in debtors:
+                u_id = str(d["unit"])
+                if specific_unit and u_id != str(specific_unit):
+                    continue
+                if d.get("total_debt", 0.0) <= 0:
+                    continue
+
+                u = next((unit for unit in all_units if str(unit["id"]) == u_id), None)
+                if not u:
+                    continue
+
+                name = u.get("tenant") if (recipient_type == "inquilino" and u.get("tenant")) else u.get("owner", "Residente")
+                role = "Inquilino" if (recipient_type == "inquilino" and u.get("tenant")) else "Propietario"
+                email = u.get("email", "")
+                phone = u.get("phone1") or u.get("phone2", "")
+                total_debt = d.get("total_debt", 0.0)
+                months_str = ", ".join(d.get("months_overdue", [])) or "Varios meses"
+
+                subject = f"Aviso de Mora y Regularización: Depto {u_id} - {condo_name}"
+                message_text = (
+                    f"Estimado(a) {name} ({role} Depto {u_id}):\n"
+                    f"Le comunicamos que su departamento registra un saldo vencido por {currency}{total_debt:.2f} ({months_str}), el cual incluye recargo por mora.\n"
+                    f"Le solicitamos regularizar sus valores pendientes a la brevedad posible para evitar restricciones en el acceso a reservas de áreas comunales.\n\n"
+                    f"Cuentas bancarias: Banco Pichincha Cta. Corriente | Titular: {condo_name} (RUC: {condo_ruc})."
+                )
+
+                previews.append({
+                    "unit": u_id,
+                    "recipient": f"{name} ({role})",
+                    "email": email,
+                    "phone": phone,
+                    "amount": total_debt,
+                    "month": months_str,
+                    "reminder_type": "overdue",
+                    "subject": subject,
+                    "message_text": message_text
+                })
+
+        return previews
+
+    @staticmethod
+    def send_payment_reminders(
+        sm,
+        reminder_type: str = "preventive",
+        specific_unit: Optional[str] = None,
+        channels: Optional[list[str]] = None,
+        background: bool = True
+    ) -> list[dict[str, Any]]:
+        previews = NotificationManager.preview_payment_reminders(sm, reminder_type=reminder_type, specific_unit=specific_unit)
+        if not previews:
+            return []
+
+        channels = channels or ["Email", "WhatsApp"]
+        cfg = sm.config
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        results = []
+
+        is_real_smtp = bool(cfg.get("smtp_user") and cfg.get("smtp_password"))
+        wa_provider = cfg.get("whatsapp_provider", "simulated")
+        is_real_wa = wa_provider in ["twilio", "meta"]
+
+        for item in previews:
+            u_id = item["unit"]
+            recipient = item["recipient"]
+            email = item["email"]
+            phone = item["phone"]
+            subject = item["subject"]
+            message_text = item["message_text"]
+
+            if "Email" in channels and email:
+                log_entry_email = {
+                    "timestamp": timestamp,
+                    "unit": u_id,
+                    "recipient": recipient,
+                    "channel": "Email",
+                    "destination": email,
+                    "subject": subject,
+                    "status": "Enviado" if not is_real_smtp else "Pendiente",
+                    "mode": "Real" if is_real_smtp else "Simulado",
+                    "details": "Modo simulación (sin credenciales SMTP configuradas)." if not is_real_smtp else "Procesando envío en segundo plano..."
+                }
+                sm.data["notification_logs"].append(log_entry_email)
+                results.append(log_entry_email)
+
+            if "WhatsApp" in channels and phone:
+                log_entry_wa = {
+                    "timestamp": timestamp,
+                    "unit": u_id,
+                    "recipient": recipient,
+                    "channel": "WhatsApp",
+                    "destination": phone,
+                    "subject": subject,
+                    "status": "Enviado" if not is_real_wa else "Pendiente",
+                    "mode": "Real" if is_real_wa else "Simulado",
+                    "details": "Modo simulación (sin credenciales de WhatsApp configuradas)." if not is_real_wa else "Procesando envío en segundo plano..."
+                }
+                sm.data["notification_logs"].append(log_entry_wa)
+                results.append(log_entry_wa)
+
+        sm.sync()
         return results
 

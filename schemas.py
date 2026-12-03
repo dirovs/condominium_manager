@@ -76,6 +76,7 @@ class ReconcileManual(BaseModel):
     late_fee: Optional[float] = 0.0
     amount: Optional[float] = None
     receipt_recipient: Optional[str] = "inquilino"
+    surplus_destination: Optional[str] = "future_aliquots"
 
 class ReconcilePair(BaseModel):
     payment_id: str
@@ -122,6 +123,7 @@ class SettingsUpdate(BaseModel):
     condo_ruc: Optional[str] = ""
     exonerate_directiva: Optional[bool] = False
     receipt_recipient_type: Optional[str] = "inquilino"
+    reserve_fund_percentage: Optional[float] = 5.0
     app_mode: Optional[str] = "produccion"
     db_type: Optional[str] = "sqlite"
     db_host: Optional[str] = ""
@@ -138,6 +140,9 @@ class BoardMemberCreate(BaseModel):
 
 class UnitCreate(BaseModel):
     id: str
+    building_id: Optional[str] = "TORRE-6"
+    floor: Optional[int] = 1
+    aliquot_percentage: Optional[float] = 0.0
     owner: str
     cedula_owner: Optional[str] = ""
     phone1: Optional[str] = ""
@@ -148,6 +153,75 @@ class UnitCreate(BaseModel):
     email2: Optional[str] = ""
     aliquot_base: Optional[float] = None
     receipt_recipient_type: Optional[str] = "general"
+
+class BuildingCreate(BaseModel):
+    id: str
+    name: str
+    address: Optional[str] = ""
+    floors_count: Optional[int] = 5
+    default_aliquot_base: Optional[float] = 25.0
+    bank_account: Optional[str] = ""
+    notes: Optional[str] = ""
+
+class BuildingUpdate(BaseModel):
+    name: Optional[str] = None
+    address: Optional[str] = None
+    floors_count: Optional[int] = None
+    default_aliquot_base: Optional[float] = None
+    bank_account: Optional[str] = None
+    notes: Optional[str] = None
+
+class BuildingBulkUnitsCreate(BaseModel):
+    floors: int = 5
+    units_per_floor: int = 4
+    start_floor: Optional[int] = 1
+    prefix: Optional[str] = ""
+    aliquot_base: Optional[float] = None
+
+class CommonAreaCreate(BaseModel):
+    id: str
+    name: str
+    building_id: Optional[str] = None
+    description: Optional[str] = ""
+    capacity: Optional[int] = 30
+    rental_fee: Optional[float] = 0.0
+    deposit_amount: Optional[float] = 0.0
+    opening_time: Optional[str] = "08:00"
+    closing_time: Optional[str] = "22:00"
+    is_active: Optional[bool] = True
+    requires_approval: Optional[bool] = True
+    allow_debtors: Optional[bool] = False
+    rules_text: Optional[str] = ""
+
+class CommonAreaUpdate(BaseModel):
+    name: Optional[str] = None
+    building_id: Optional[str] = None
+    description: Optional[str] = None
+    capacity: Optional[int] = None
+    rental_fee: Optional[float] = None
+    deposit_amount: Optional[float] = None
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
+    is_active: Optional[bool] = None
+    requires_approval: Optional[bool] = None
+    allow_debtors: Optional[bool] = None
+    rules_text: Optional[str] = None
+
+class CommonAreaReservationCreate(BaseModel):
+    common_area_id: str
+    unit_id: str
+    date: str  # YYYY-MM-DD
+    start_time: str  # HH:MM
+    end_time: str  # HH:MM
+    guest_count: Optional[int] = 1
+    event_type: Optional[str] = "Reunión"
+    reserved_by: Optional[str] = ""
+    notes: Optional[str] = ""
+
+class CommonAreaReservationStatusUpdate(BaseModel):
+    status: str  # 'Aprobada', 'Rechazada', 'Cancelada', 'Finalizada'
+    admin_response: Optional[str] = ""
+
 
 class LoginRequest(BaseModel):
     cedula: Optional[str] = ""
@@ -192,8 +266,32 @@ class ReviewQueueApproveRequest(BaseModel):
     bank_reference: str
     payment_date: Optional[str] = None
     amount: Optional[float] = None
+    late_fee: Optional[float] = None
     receipt_recipient: Optional[str] = "inquilino"
+    surplus_destination: Optional[str] = "future_aliquots"
 
 class ReviewQueueRejectRequest(BaseModel):
     reason: Optional[str] = "Comprobante no válido o no encontrado en extracto bancario"
+
+class AutoReconcileBatchRequest(BaseModel):
+    min_score: Optional[int] = 80
+    selected_suggestion_ids: Optional[list[str]] = None
+
+class PettyCashTransactionCreate(BaseModel):
+    date: str  # YYYY-MM-DD
+    type: str  # "Ingreso" o "Egreso"
+    amount: float
+    category: Optional[str] = "Varios"
+    concept: str
+    voucher_no: Optional[str] = ""
+    responsible: Optional[str] = "Administración"
+
+class TreasurySummaryResponse(BaseModel):
+    total_bank_balance: float
+    operating_fund: float
+    reserve_fund: float
+    petty_cash_balance: float
+    reserve_percentage: float
+    currency: str
+
 

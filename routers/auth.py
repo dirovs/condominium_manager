@@ -1,7 +1,7 @@
 import random
 from datetime import datetime, timedelta
 from typing import Optional
-from fastapi import APIRouter, Request, HTTPException, Depends
+from fastapi import APIRouter, Request, Response, HTTPException, Depends
 from sqlmodel import Session, select
 from sqlalchemy import func, or_
 
@@ -249,7 +249,7 @@ def reset_password(req: ResetPasswordRequest):
         return {"status": "success", "message": "¡Contraseña actualizada exitosamente! Ya puedes iniciar sesión con tu nueva contraseña."}
 
 @router.post("/api/auth/login")
-def login(req: LoginRequest, request: Request):
+def login(req: LoginRequest, request: Request, response: Response = None):
     sm = get_sm()
     client_ip = request.client.host if request.client else "127.0.0.1"
 
@@ -405,6 +405,16 @@ def login(req: LoginRequest, request: Request):
         }
         access_token = create_access_token(token_payload)
         login_limiter.reset(rate_key)
+
+        if response is not None:
+            response.set_cookie(
+                key="access_token",
+                value=access_token,
+                httponly=False,
+                samesite="lax",
+                max_age=86400,
+                path="/"
+            )
 
         return {
             "status": "success",

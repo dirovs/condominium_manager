@@ -18,6 +18,7 @@ function getAuthUrl(url) {
     if (!url) return url;
     const token = getAuthToken();
     if (!token) return url;
+    if (url.includes('token=')) return url;
     const separator = url.includes('?') ? '&' : '?';
     return `${url}${separator}token=${encodeURIComponent(token)}`;
 }
@@ -33,6 +34,26 @@ function escapeHtml(str) {
         .replace(/'/g, '&#039;');
 }
 window.escapeHtml = escapeHtml;
+
+function formatMoney(amount, currency = '$') {
+    const num = Number(amount) || 0;
+    return `${currency} ${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+window.formatMoney = formatMoney;
+
+function getTableSkeletonHtml(cols = 5, rows = 4) {
+    let html = '';
+    for (let r = 0; r < rows; r++) {
+        html += '<tr>';
+        for (let c = 0; c < cols; c++) {
+            const width = c === 0 ? '60px' : (c === cols - 1 ? '100px' : '130px');
+            html += `<td><span class="skeleton-box" style="width: ${width}; height: 18px;"></span></td>`;
+        }
+        html += '</tr>';
+    }
+    return html;
+}
+window.getTableSkeletonHtml = getTableSkeletonHtml;
 
 
 // Intercept fetch globally to pass Authorization Bearer and X-User-Role headers
@@ -84,6 +105,12 @@ let additionalChargesData = [];
 let bankStatementData = [];
 let settingsData = {};
 let unitsData = [];
+let buildingsData = [];
+let commonAreasData = [];
+let reservationsData = [];
+let selectedBuildingFilter = "";
+let editingBuildingId = null;
+let editingCommonAreaId = null;
 let unitsSortKey = 'id';
 let unitsSortAsc = true;
 let editingUnitId = null;
@@ -114,6 +141,11 @@ let selectedPayment = null;
 let selectedBankTx = null;
 let statementUploadedFile = null;
 
+// Phase 2: Treasury and Smart Auto-Reconciliation state
+let smartSuggestionsData = [];
+let treasuryData = {};
+let pettyCashData = [];
+
 // Global User state
 let currentUser = null;
 
@@ -127,12 +159,25 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('expense-date').value = todayStr;
     document.getElementById('bank-date').value = todayStr;
     document.getElementById('other-income-date').value = todayStr;
+    const pettyDateEl = document.getElementById('petty-date');
+    if (pettyDateEl) pettyDateEl.value = todayStr;
     
     // Tab Switching
     document.querySelectorAll('.top-nav .nav-item').forEach(item => {
         item.addEventListener('click', () => {
             const targetTab = item.getAttribute('data-tab');
             switchTab(targetTab);
+        });
+    });
+
+    // Submenu accordion toggle in sidebar navigation
+    document.querySelectorAll('.submenu-trigger').forEach(trigger => {
+        trigger.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const parent = trigger.closest('.has-submenu');
+            if (parent) {
+                parent.classList.toggle('mobile-open');
+            }
         });
     });
 
@@ -144,6 +189,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const dropdown = document.getElementById('profile-dropdown');
         if (dropdown && !event.target.closest('.user-profile')) {
             dropdown.style.display = 'none';
+        }
+    });
+
+    // Close mobile drawer on Escape key
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            toggleNavDrawer(false);
         }
     });
 
@@ -222,6 +274,10 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
         currentUser = JSON.parse(localStorage.getItem('currentUser'));
         if (currentUser) {
+            const token = currentUser.access_token || currentUser.token;
+            if (token) {
+                document.cookie = `access_token=${encodeURIComponent(token)}; path=/; max-age=86400; SameSite=Lax`;
+            }
             toggleLoginScreen(false);
             applyRoleAccess(currentUser);
             loadAllData();
@@ -255,8 +311,55 @@ function showToast(message, type = 'success') {
     }, 4000);
 }
 
+// Responsive Mobile/Tablet Drawer Toggle
+function toggleNavDrawer(forceOpen) {
+    const appContainer = document.querySelector('.app-container');
+    const sidebarNav = document.getElementById('sidebar-nav');
+    const navMenu = document.getElementById('main-nav-menu');
+    const backdrop = document.getElementById('nav-drawer-backdrop');
+    const target = sidebarNav || navMenu;
+    if (!target) return;
+
+    // Desktop mode (> 1024px): toggle collapsible sidebar only on explicit toggle
+    if (window.innerWidth > 1024) {
+        if (typeof forceOpen !== 'boolean' && appContainer) {
+            appContainer.classList.toggle('sidebar-collapsed');
+        }
+        return;
+    }
+
+    // Mobile/Tablet drawer mode (<= 1024px)
+    const isOpen = typeof forceOpen === 'boolean' ? forceOpen : !target.classList.contains('open');
+    if (isOpen) {
+        if (sidebarNav) sidebarNav.classList.add('open');
+        if (navMenu) navMenu.classList.add('open');
+        if (backdrop) backdrop.classList.add('open');
+        if (window.lucide) lucide.createIcons();
+    } else {
+        if (sidebarNav) sidebarNav.classList.remove('open');
+        if (navMenu) navMenu.classList.remove('open');
+        if (backdrop) backdrop.classList.remove('open');
+    }
+}
+window.toggleNavDrawer = toggleNavDrawer;
+
+// Auto-sync sidebar/drawer state when resizing viewport
+window.addEventListener('resize', () => {
+    if (window.innerWidth > 1024) {
+        const sidebarNav = document.getElementById('sidebar-nav');
+        const navMenu = document.getElementById('main-nav-menu');
+        const backdrop = document.getElementById('nav-drawer-backdrop');
+        if (sidebarNav) sidebarNav.classList.remove('open');
+        if (navMenu) navMenu.classList.remove('open');
+        if (backdrop) backdrop.classList.remove('open');
+    }
+});
+
 // Switch Tabs
 function switchTab(tabId) {
+    // Close mobile drawer if open
+    toggleNavDrawer(false);
+
     if (currentUser && (currentUser.role === 'owner' || currentUser.role === 'tenant')) {
         tabId = 'mis-finanzas';
     }
@@ -294,6 +397,8 @@ function switchTab(tabId) {
     const titles = {
         'resumen': 'Resumen General',
         'departamentos': 'Directorio de Departamentos',
+        'edificios': 'Gestión de Edificios y Torres',
+        'areas-comunales': 'Áreas Comunales y Reservas',
         'alicuotas': 'Control de Alícuotas',
         'gastos': 'Registro y Control de Gastos',
         'deudores': 'Control de Deudores y Cargos Adicionales',
@@ -301,6 +406,7 @@ function switchTab(tabId) {
         'reportes': 'Reportes Financieros',
         'whatsapp': 'Procesamiento e Integración WhatsApp',
         'config': 'Configuración del Sistema',
+        'audit': 'Bitácora de Auditoría y Seguridad',
         'admins': 'Gestión de Administradores',
         'mis-finanzas': 'Mis Finanzas y Pagos'
     };
@@ -310,6 +416,14 @@ function switchTab(tabId) {
     const vtm = document.getElementById('view-title-main');
     if (vtm) vtm.innerText = title;
 
+    // Load tab-specific views
+    if (tabId === 'edificios') {
+        renderBuildingsTable();
+    }
+    if (tabId === 'areas-comunales') {
+        renderCommonAreasGrid();
+        renderReservationsTable();
+    }
     // Load admin list when switching to admins tab
     if (tabId === 'admins') {
         loadAdmins();
@@ -321,6 +435,20 @@ function switchTab(tabId) {
     // Initialize reports tab
     if (tabId === 'reportes') {
         initReportesTab();
+    }
+    // Load treasury and smart suggestions when switching to banco tab
+    if (tabId === 'banco') {
+        fetchTreasurySummary();
+        fetchReconciliationSuggestions();
+    }
+    // Load audit logs and stats when switching to audit tab
+    if (tabId === 'audit') {
+        loadAuditStats();
+        loadAuditLogs();
+    }
+    // Load backups when switching to config tab
+    if (tabId === 'config') {
+        loadBackupsList();
     }
 }
 
@@ -366,7 +494,10 @@ async function loadAllData() {
     try {
         await fetchSummary();
         await fetchSettings();
+        await fetchBuildings();
         await fetchUnits();
+        await fetchCommonAreas();
+        await fetchReservations();
         await fetchAliquots();
         await fetchExpenses();
         await fetchOtherIncomes();
@@ -374,10 +505,13 @@ async function loadAllData() {
         await fetchDebtors();
         await fetchAdditionalCharges();
         await fetchBankStatement();
+        await fetchTreasurySummary();
+        await fetchReconciliationSuggestions();
         await loadNotificationLogs();
         
-        // Populate Unit selection lists
+        // Populate Unit and Building selection lists
         populateUnitDropdowns();
+        populateBuildingFilterDropdowns();
         
         // Count manual validations pending for sidebar badge
         updateValidationBadge();
@@ -474,8 +608,22 @@ async function fetchSummary() {
         const chartsGrid = document.querySelector('.charts-grid');
         if (chartsGrid) chartsGrid.style.display = 'grid';
         
-        document.getElementById('gauge-percent').innerText = `${summaryStats.current_month_progress}%`;
-        document.getElementById('gauge-fill').style.transform = `rotate(${summaryStats.current_month_progress * 1.8}deg)`;
+        const labelEl = document.getElementById('gauge-month-label');
+        if (labelEl && summaryStats.current_month && summaryStats.current_year) {
+            labelEl.innerText = `${summaryStats.current_month} ${summaryStats.current_year}`;
+        }
+        const percentEl = document.getElementById('gauge-percent');
+        if (percentEl && summaryStats.current_month_progress !== undefined) {
+            percentEl.innerText = `${summaryStats.current_month_progress}%`;
+        }
+        const fillEl = document.getElementById('gauge-fill');
+        if (fillEl && summaryStats.current_month_progress !== undefined) {
+            fillEl.style.transform = `rotate(${Math.min(summaryStats.current_month_progress * 1.8, 180)}deg)`;
+        }
+        const subtitleEl = document.getElementById('gauge-subtitle');
+        if (subtitleEl && summaryStats.current_month_paid_count !== undefined) {
+            subtitleEl.innerText = `${summaryStats.current_month_paid_count} de ${summaryStats.current_month_total_count} deptos pagados`;
+        }
     }
 }
 
@@ -503,6 +651,8 @@ async function fetchSettings() {
     document.getElementById('config-late-day').value = settingsData.late_fee_day || 15;
     document.getElementById('config-late-amount').value = settingsData.late_fee_amount || 10.00;
     document.getElementById('config-currency').value = settingsData.currency || "$";
+    const resPctInput = document.getElementById('config-reserve-percentage');
+    if (resPctInput) resPctInput.value = settingsData.reserve_fund_percentage !== undefined ? settingsData.reserve_fund_percentage : 5.0;
     document.getElementById('config-initial-bank-balance').value = settingsData.initial_bank_balance || 0.00;
     document.getElementById('config-default-aliquot').value = settingsData.default_aliquot_base || 70.00;
     document.getElementById('config-exonerate-directiva').checked = !!settingsData.exonerate_directiva;
@@ -627,7 +777,8 @@ function populateUnitDropdowns() {
         document.getElementById('charge-unit'),
         document.getElementById('receipt-manual-unit'),
         document.getElementById('initial-debt-unit'),
-        document.getElementById('board-unit')
+        document.getElementById('board-unit'),
+        document.getElementById('res-unit-id')
     ];
     
     dropdowns.forEach(dropdown => {
@@ -806,18 +957,18 @@ function initCharts() {
                 {
                     label: 'Ingresos Recaudados',
                     data: revenueByMonth,
-                    backgroundColor: 'rgba(99, 102, 241, 0.7)',
-                    borderColor: '#6366f1',
-                    borderWidth: 1,
-                    borderRadius: 4
+                    backgroundColor: '#7BD3EA',
+                    borderColor: '#5CC2DF',
+                    borderWidth: 0,
+                    borderRadius: 6
                 },
                 {
                     label: 'Gastos Ejecutados',
                     data: expensesByMonth,
-                    backgroundColor: 'rgba(239, 68, 68, 0.6)',
-                    borderColor: '#ef4444',
-                    borderWidth: 1,
-                    borderRadius: 4
+                    backgroundColor: '#F6C365',
+                    borderColor: '#E8B04A',
+                    borderWidth: 0,
+                    borderRadius: 6
                 }
             ]
         },
@@ -825,13 +976,13 @@ function initCharts() {
             responsive: true,
             maintainAspectRatio: false,
             plugins: {
-                legend: { labels: { color: '#f3f4f6', font: { family: 'Plus Jakarta Sans' } } }
+                legend: { labels: { color: '#5A6577', font: { family: 'Plus Jakarta Sans', size: 11 } } }
             },
             scales: {
-                x: { grid: { color: 'rgba(255, 255, 255, 0.05)' }, ticks: { color: '#9ca3af' } },
+                x: { grid: { display: false }, ticks: { color: '#8E98A8', font: { size: 11 } } },
                 y: { 
-                    grid: { color: 'rgba(255, 255, 255, 0.05)' }, 
-                    ticks: { color: '#9ca3af', callback: (val) => `${currency}${val}` } 
+                    grid: { color: 'rgba(15, 23, 42, 0.06)' }, 
+                    ticks: { color: '#8E98A8', font: { size: 11 }, callback: (val) => `${currency}${val}` } 
                 }
             }
         }
@@ -846,12 +997,12 @@ function initCharts() {
     const catLabels = Object.keys(categories);
     const catValues = Object.values(categories);
     const catColors = [
-        '#2563eb', // Blue
-        '#10b981', // Green
-        '#8b5cf6', // Violet
-        '#f59e0b', // Amber
-        '#ef4444', // Red
-        '#64748b'  // Grey
+        '#7BD3EA', // Sky Blue
+        '#F6C365', // Soft Amber
+        '#47526E', // Slate Navy
+        '#00B69B', // Mint Emerald
+        '#F16063', // Soft Coral
+        '#94A3B8'  // Cool Grey
     ];
 
     // Render Expenses Chart
@@ -865,29 +1016,113 @@ function initCharts() {
             datasets: [{
                 data: catValues,
                 backgroundColor: catColors.slice(0, catLabels.length),
-                borderWidth: 1,
-                borderColor: '#111827'
+                borderWidth: 3,
+                borderColor: '#ffffff'
             }]
         },
         options: {
             responsive: true,
             maintainAspectRatio: false,
+            cutout: '66%',
             plugins: {
                 legend: { 
                     position: 'right',
-                    labels: { color: '#f3f4f6', font: { family: 'Plus Jakarta Sans', size: 10 } } 
+                    labels: { color: '#5A6577', font: { family: 'Plus Jakarta Sans', size: 11 } } 
                 }
             }
         }
     });
 
-    // Update gauge text details
-    const currentMonth = "Junio";
-    const currentYear = 2026;
-    const curAliquots = aliquotsData.filter(a => a.month === currentMonth && a.year === currentYear);
-    const paidCount = curAliquots.filter(a => a.status === 'Pagado').length;
-    document.getElementById('gauge-subtitle').innerText = `${paidCount} de ${curAliquots.length} deptos pagados`;
+    // Update gauge and month selector
+    populateGaugeMonthSelect();
+    const select = document.getElementById('gauge-month-select');
+    changeGaugeMonth(select ? select.value : null);
 }
+
+// Populate and handle gauge month selector
+function populateGaugeMonthSelect() {
+    const select = document.getElementById('gauge-month-select');
+    if (!select || !aliquotsData || aliquotsData.length === 0) return;
+
+    const monthsOrder = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+    
+    // Extract unique month + year pairs
+    const pairsMap = new Map();
+    aliquotsData.forEach(a => {
+        if (a.month && a.year) {
+            const key = `${a.month} ${a.year}`;
+            if (!pairsMap.has(key)) {
+                pairsMap.set(key, { month: a.month, year: parseInt(a.year, 10) });
+            }
+        }
+    });
+
+    const sortedPairs = Array.from(pairsMap.values()).sort((a, b) => {
+        if (b.year !== a.year) return b.year - a.year;
+        return monthsOrder.indexOf(b.month) - monthsOrder.indexOf(a.month);
+    });
+
+    if (sortedPairs.length === 0) return;
+
+    const currentSelected = select.value;
+    select.innerHTML = "";
+    
+    const defaultKey = (summaryStats && summaryStats.current_month && summaryStats.current_year) 
+        ? `${summaryStats.current_month} ${summaryStats.current_year}` 
+        : `${sortedPairs[0].month} ${sortedPairs[0].year}`;
+
+    sortedPairs.forEach(p => {
+        const key = `${p.month} ${p.year}`;
+        const opt = document.createElement('option');
+        opt.value = key;
+        opt.textContent = key;
+        select.appendChild(opt);
+    });
+
+    if (currentSelected && pairsMap.has(currentSelected)) {
+        select.value = currentSelected;
+    } else if (pairsMap.has(defaultKey)) {
+        select.value = defaultKey;
+    } else {
+        select.value = `${sortedPairs[0].month} ${sortedPairs[0].year}`;
+    }
+}
+
+function changeGaugeMonth(selectedVal) {
+    if (!selectedVal) {
+        const select = document.getElementById('gauge-month-select');
+        selectedVal = select ? select.value : null;
+    }
+    
+    let targetMonth = (summaryStats && summaryStats.current_month) ? summaryStats.current_month : "Noviembre";
+    let targetYear = (summaryStats && summaryStats.current_year) ? summaryStats.current_year : 2026;
+
+    if (selectedVal) {
+        const parts = selectedVal.split(' ');
+        if (parts.length >= 2) {
+            targetMonth = parts[0];
+            targetYear = parseInt(parts[1], 10);
+        }
+    }
+
+    if (aliquotsData && aliquotsData.length > 0) {
+        const curAliquots = aliquotsData.filter(a => a.month === targetMonth && parseInt(a.year, 10) === targetYear && a.status !== 'Exonerado');
+        const paidCount = curAliquots.filter(a => a.status === 'Pagado').length;
+        const totalCount = curAliquots.length;
+        const percent = totalCount > 0 ? Math.round((paidCount / totalCount) * 1000) / 10 : 0;
+
+        const percentEl = document.getElementById('gauge-percent');
+        const fillEl = document.getElementById('gauge-fill');
+        const subtitleEl = document.getElementById('gauge-subtitle');
+        const labelEl = document.getElementById('gauge-month-label');
+
+        if (percentEl) percentEl.innerText = `${percent}%`;
+        if (fillEl) fillEl.style.transform = `rotate(${Math.min(percent * 1.8, 180)}deg)`;
+        if (subtitleEl) subtitleEl.innerText = `${paidCount} de ${totalCount} deptos pagados`;
+        if (labelEl) labelEl.innerText = `${targetMonth} ${targetYear}`;
+    }
+}
+window.changeGaugeMonth = changeGaugeMonth;
 
 // Render Recent Payments on Dashboard
 function renderRecentPayments() {
@@ -1012,7 +1247,11 @@ function renderAliquotsTable() {
     let filtered = aliquotsData;
     
     if (searchVal) {
-        filtered = filtered.filter(a => a.unit.toLowerCase().includes(searchVal) || a.owner.toLowerCase().includes(searchVal));
+        filtered = filtered.filter(a => 
+            (a.unit && a.unit.toLowerCase().includes(searchVal)) || 
+            (a.owner && a.owner.toLowerCase().includes(searchVal)) ||
+            (a.tenant && a.tenant.toLowerCase().includes(searchVal))
+        );
     }
     if (monthVal) {
         filtered = filtered.filter(a => a.month === monthVal);
@@ -1022,6 +1261,12 @@ function renderAliquotsTable() {
     }
     if (statusVal) {
         filtered = filtered.filter(a => a.status === statusVal);
+    }
+    if (selectedBuildingFilter) {
+        filtered = filtered.filter(a => {
+            const u = (unitsData || []).find(x => x.id === a.unit);
+            return u && u.building_id === selectedBuildingFilter;
+        });
     }
 
     // Sort by unit first, then year, then month index
@@ -1040,7 +1285,7 @@ function renderAliquotsTable() {
     }
 
     if (filtered.length === 0) {
-        tableBody.innerHTML = getTableEmptyStateHtml(11, 'receipt', 'No se encontraron alícuotas', 'Modifica los filtros de búsqueda para reintentar.');
+        tableBody.innerHTML = getTableEmptyStateHtml(12, 'receipt', 'No se encontraron alícuotas', 'Modifica los filtros de búsqueda para reintentar.');
         const pagContainer = document.getElementById('pagination-aliquots');
         if (pagContainer) pagContainer.innerHTML = "";
         lucide.createIcons();
@@ -1070,7 +1315,7 @@ function renderAliquotsTable() {
         // Actions buttons depending on state
         let actions = '<div class="aliquot-actions">';
         if (a.status === 'Pagado') {
-            actions += `<a href="/api/receipts/aliquot/${a.id}/pdf" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo Oficial"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a> 
+            actions += `<a href="${getAuthUrl(`/api/receipts/aliquot/${a.id}/pdf`)}" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo Oficial"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a> 
                         <button class="btn btn-secondary-sm" onclick="resendReceipt('${a.id}', 'aliquot')" title="Reenviar por Mail y WhatsApp"><i data-lucide="send" style="width:12px;height:12px;"></i> Reenviar</button>
                         <button class="btn btn-secondary-sm" onclick="openEditAliquotModal('${a.id}', '${a.unit}', '${a.month} ${a.year}', ${a.amount}, '${(a.reference || '').replace(/'/g, "\\'")}', '${a.payment_date || ''}')" title="Editar Referencia / Alícuota"><i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar</button>
                         <button class="btn btn-secondary-sm text-red" onclick="confirmUndoPayment('${a.id}', 'aliquot')" title="Eliminar/Deshacer Pago"><i data-lucide="trash-2" style="width:12px;height:12px;"></i> Deshacer</button>`;
@@ -1088,7 +1333,7 @@ function renderAliquotsTable() {
         }
 
         if (a.comprobante_url) {
-            actions += `<a href="${a.comprobante_url}" target="_blank" class="btn btn-secondary-sm" title="Ver Comprobante Original" style="border-color: rgba(99, 102, 241, 0.3); background: rgba(99, 102, 241, 0.05); color: #c7d2fe;"><i data-lucide="image" style="width:12px;height:12px;"></i> Foto</a>`;
+            actions += `<a href="${getAuthUrl(a.comprobante_url)}" target="_blank" class="btn btn-secondary-sm" title="Ver Comprobante Original" style="border-color: rgba(99, 102, 241, 0.3); background: rgba(99, 102, 241, 0.05); color: #c7d2fe;"><i data-lucide="image" style="width:12px;height:12px;"></i> Foto</a>`;
         }
         
         if (currentUser && currentUser.role === 'superadmin') {
@@ -1106,11 +1351,15 @@ function renderAliquotsTable() {
         const refEditBtn = `<button class="btn-icon-subtle" onclick="openEditAliquotModal('${a.id}', '${a.unit}', '${a.month} ${a.year}', ${a.amount}, '${(a.reference || '').replace(/'/g, "\\'")}', '${a.payment_date || ''}')" title="Editar Referencia Bancaria" style="background:transparent;border:none;color:var(--text-muted);cursor:pointer;margin-left:4px;vertical-align:middle;"><i data-lucide="edit-3" style="width:12px;height:12px;"></i></button>`;
         const refDisplay = a.reference ? `<code>${a.reference}</code>${refEditBtn}` : `<span class="text-muted">-</span>${refEditBtn}`;
 
+        const ownerDisplay = a.owner ? escapeHtml(a.owner) : '<span class="text-muted">Desconocido</span>';
+        const tenantDisplay = a.tenant ? escapeHtml(a.tenant) : '<span class="text-muted">-</span>';
+
         row.innerHTML = `
-            <td><small>${a.id}</small></td>
-            <td><strong>${a.unit}</strong></td>
-            <td>${a.owner}</td>
-            <td>${a.month} ${a.year}</td>
+            <td><small>${escapeHtml(a.id || '')}</small></td>
+            <td><strong>${escapeHtml(a.unit || '')}</strong></td>
+            <td>${ownerDisplay}</td>
+            <td>${tenantDisplay}</td>
+            <td>${escapeHtml(a.month || '')} ${a.year || ''}</td>
             <td>${aliquotAmtDisplay}</td>
             <td>${currency}${a.late_fee.toFixed(2)}</td>
             <td><strong>${currency}${(a.amount + a.late_fee).toFixed(2)}</strong></td>
@@ -1239,7 +1488,7 @@ async function uploadReceiptForAliquot(id, file) {
             if (result.status === 'success') {
                 showToast("¡Comprobante procesado y conciliado en banco!");
                 if (result.receipt_url) {
-                    window.open(result.receipt_url, '_blank');
+                    window.open(getAuthUrl(result.receipt_url), '_blank');
                 }
             } else if (result.status === 'manual_validation') {
                 showToast("Comprobante registrado: Referencia no coincide (Validación Manual).", "warning");
@@ -1291,11 +1540,11 @@ function renderExpensesTable() {
             <td>${e.description}</td>
             <td><strong>${currency}${e.amount.toFixed(2)}</strong></td>
             <td>
-                <div style="display:flex; gap:6px;">
-                    <button class="btn-action-small" onclick="editExpense('${e.id}')" title="Editar Gasto" style="background:var(--primary); color:white; border-color:var(--primary); padding:4px 8px; display:flex; align-items:center; gap:4px;">
+                <div class="aliquot-actions">
+                    <button class="btn btn-secondary-sm" onclick="editExpense('${e.id}')" title="Editar Gasto">
                         <i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar
                     </button>
-                    <button class="btn-action-small btn-undo" onclick="confirmDeleteExpense('${e.id}')" title="Eliminar Gasto" style="padding:4px 8px; display:flex; align-items:center; gap:4px;">
+                    <button class="btn btn-secondary-sm text-red" onclick="confirmDeleteExpense('${e.id}')" title="Eliminar Gasto">
                         <i data-lucide="trash-2" style="width:12px;height:12px;"></i> Eliminar
                     </button>
                 </div>
@@ -1343,11 +1592,11 @@ function renderOtherIncomesTable() {
             <td><code>${o.reference || 'N/A'}</code></td>
             <td><strong>${currency}${o.amount.toFixed(2)}</strong></td>
             <td>
-                <div style="display:flex; gap:6px;">
-                    <button class="btn-action-small" onclick="editOtherIncome(${o.id})" title="Editar Ingreso" style="background:var(--primary); color:white; border-color:var(--primary); padding:4px 8px; display:flex; align-items:center; gap:4px;">
+                <div class="aliquot-actions">
+                    <button class="btn btn-secondary-sm" onclick="editOtherIncome(${o.id})" title="Editar Ingreso">
                         <i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar
                     </button>
-                    <button class="btn-action-small btn-undo" onclick="confirmDeleteOtherIncome(${o.id})" title="Eliminar/Deshacer Ingreso" style="padding:4px 8px; display:flex; align-items:center; gap:4px;">
+                    <button class="btn btn-secondary-sm text-red" onclick="confirmDeleteOtherIncome(${o.id})" title="Eliminar/Deshacer Ingreso">
                         <i data-lucide="trash-2" style="width:12px;height:12px;"></i> Eliminar
                     </button>
                 </div>
@@ -1515,15 +1764,44 @@ async function handleAddBoardMember(e) {
 }
 
 // Render Debtors table
+function clearDebtorsFilter() {
+    const u = document.getElementById('debtors-filter-unit');
+    const s = document.getElementById('debtors-filter-search');
+    if (u) u.value = '';
+    if (s) s.value = '';
+    renderDebtorsTable();
+}
+
 function renderDebtorsTable() {
-    const tbody = document.getElementById('table-debtors').querySelector('tbody');
+    const table = document.getElementById('table-debtors');
+    if (!table) return;
+    const tbody = table.querySelector('tbody');
     tbody.innerHTML = "";
     const currency = settingsData.currency || '$';
 
-    const moraData = debtorsData.filter(d => d.total_debt > 0);
+    const unitFilter = (document.getElementById('debtors-filter-unit')?.value || '').trim().toLowerCase();
+    const searchFilter = (document.getElementById('debtors-filter-search')?.value || '').trim().toLowerCase();
+
+    let moraData = debtorsData.filter(d => d.total_debt > 0);
+
+    if (unitFilter) {
+        moraData = moraData.filter(d => String(d.unit || '').toLowerCase().includes(unitFilter));
+    }
+    if (searchFilter) {
+        moraData = moraData.filter(d => 
+            String(d.owner || '').toLowerCase().includes(searchFilter) ||
+            String(d.tenant || '').toLowerCase().includes(searchFilter)
+        );
+    }
+    if (selectedBuildingFilter) {
+        moraData = moraData.filter(d => {
+            const u = (unitsData || []).find(x => x.id === d.unit);
+            return u && u.building_id === selectedBuildingFilter;
+        });
+    }
 
     if (moraData.length === 0) {
-        tbody.innerHTML = getTableEmptyStateHtml(6, 'check-circle-2', '¡Felicitaciones!', 'No existen deudores en el edificio.');
+        tbody.innerHTML = getTableEmptyStateHtml(8, 'check-circle-2', '¡Sin deudores!', 'No se encontraron registros de deudores con los filtros aplicados.');
         lucide.createIcons();
         return;
     }
@@ -1532,11 +1810,20 @@ function renderDebtorsTable() {
         const row = document.createElement('tr');
         
         // List unpaid details as small items
-        const detailsList = d.details.map(item => `<li><small>${item}</small></li>`).join('');
+        const detailsList = (d.details || []).map(item => `<li><small>${item}</small></li>`).join('');
         
+        // Extra charges detail formatting
+        let chargesHtml = '<span class="text-muted">-</span>';
+        if (d.charges_str && d.charges_str !== '-') {
+            chargesHtml = `<span style="color: #fbbf24; font-size: 0.82rem;">${d.charges_str}</span>`;
+            if (d.charges_str.includes('Abonado:')) {
+                chargesHtml += `<br/><button type="button" class="btn btn-secondary-sm" onclick="showAbonosHistory('${d.unit}')" title="Ver Historial de Abonos" style="padding: 2px 7px; font-size: 11px; margin-top: 4px; display: inline-flex; align-items: center; gap: 4px; color: #0369a1; background: #e0f2fe; border: 1px solid #bae6fd; border-radius: 4px; cursor: pointer; font-weight: 500;"><i data-lucide="history" style="width:11px;height:11px;"></i> Ver abonos</button>`;
+            }
+        }
+
         // Prefilled warning message
         const condoName = settingsData.condo_name || 'Condominio El Mirador';
-        const warningMessage = `Estimado(a) ${d.owner}, de la administración del ${condoName} le escribimos para recordarle que tiene un saldo pendiente de ${currency}${d.total_debt.toFixed(2)} correspondiente a: ${d.details.join(', ')}. Agradecemos su puntualidad y pronto pago.`;
+        const warningMessage = `Estimado(a) ${d.owner}, de la administración del ${condoName} le escribimos para recordarle que tiene un saldo pendiente de ${currency}${Number(d.total_debt).toFixed(2)} correspondiente a: ${(d.details || []).join(', ')}. Agradecemos su puntualidad y pronto pago.`;
         const encodedMsg = encodeURIComponent(warningMessage);
         
         // WhatsApp button logic
@@ -1544,14 +1831,16 @@ function renderDebtorsTable() {
 
         row.innerHTML = `
             <td><strong>Depto ${d.unit}</strong></td>
-            <td>${d.owner}</td>
-            <td class="text-center"><span class="badge" style="position:relative; right:auto;">${d.unpaid_aliquots_count}</span></td>
+            <td><b>${d.owner || '-'}</b></td>
+            <td>${d.tenant ? '<span style="color: #94a3b8;">' + d.tenant + '</span>' : '<span style="color: #64748b;">-</span>'}</td>
+            <td class="text-center"><span class="badge" style="position:relative; right:auto;">${d.unpaid_aliquots_count || 0}</span></td>
             <td>
-                <ul style="list-style-type:none; padding-left:0;">
+                <ul style="list-style-type:none; padding-left:0; margin:0;">
                     ${detailsList}
                 </ul>
             </td>
-            <td><strong class="text-red">${currency}${d.total_debt.toFixed(2)}</strong></td>
+            <td>${chargesHtml}</td>
+            <td><strong class="text-red">${currency}${Number(d.total_debt).toFixed(2)}</strong></td>
             <td>${whatsappBtn}</td>
         `;
         tbody.appendChild(row);
@@ -1581,7 +1870,7 @@ function renderAdditionalChargesTable() {
         if (c.status === 'Pagado') {
             statusClass = "paid";
             statusText = "Pagado";
-            action += `<a href="/api/receipts/charge/${c.id}/pdf" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo Oficial"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a>
+            action += `<a href="${getAuthUrl(`/api/receipts/charge/${c.id}/pdf`)}" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo Oficial"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a>
                        <button class="btn btn-secondary-sm" onclick="resendReceipt('${c.id}', 'charge')" title="Reenviar por Mail y WhatsApp"><i data-lucide="send" style="width:12px;height:12px;"></i> Reenviar</button>
                        <button class="btn btn-secondary-sm" onclick="editInitialDebt('${c.id}')" title="Editar Monto / Referencia"><i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar</button>
                        <button class="btn btn-secondary-sm text-red" onclick="confirmUndoPayment('${c.id}', 'charge')" title="Eliminar/Deshacer Pago"><i data-lucide="trash-2" style="width:12px;height:12px;"></i> Deshacer</button>`;
@@ -1591,15 +1880,16 @@ function renderAdditionalChargesTable() {
             action += `<button class="btn btn-primary" onclick="openManualValidationModal('${c.id}', 'charge', '${c.unit}', '${c.type}: ${c.description}', ${c.amount})"><i data-lucide="check" style="width:12px;height:12px;"></i> Validar</button>
                        <button class="btn btn-secondary-sm" onclick="editInitialDebt('${c.id}')" title="Editar Monto / Referencia"><i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar</button>`;
             if (hasReceipt) {
-                action += `<a href="/api/receipts/charge/${c.id}/pdf" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a>
+                action += `<a href="${getAuthUrl(`/api/receipts/charge/${c.id}/pdf`)}" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a>
                            <button class="btn btn-secondary-sm" onclick="resendReceipt('${c.id}', 'charge')" title="Reenviar"><i data-lucide="send" style="width:12px;height:12px;"></i> Reenviar</button>`;
             }
             action += `<button class="btn btn-secondary-sm text-red" onclick="confirmUndoPayment('${c.id}', 'charge')" title="Rechazar/Deshacer"><i data-lucide="trash-2" style="width:12px;height:12px;"></i> Deshacer</button>`;
         } else {
-            action += `<button class="btn btn-secondary-sm" onclick="openManualValidationModal('${c.id}', 'charge', '${c.unit}', '${c.type}: ${c.description}', ${c.amount})">Cobrar</button>
+            const btnLabel = (c.paid_amount && c.paid_amount > 0) ? 'Abonar' : 'Cobrar';
+            action += `<button class="btn btn-secondary-sm" onclick="openManualValidationModal('${c.id}', 'charge', '${c.unit}', '${c.type}: ${c.description}', ${c.amount})" title="Registrar pago o abono individual">${btnLabel}</button>
                        <button class="btn btn-secondary-sm" onclick="editInitialDebt('${c.id}')" title="Editar Monto / Referencia"><i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar</button>`;
             if (hasReceipt) {
-                action += `<a href="/api/receipts/charge/${c.id}/pdf" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a>
+                action += `<a href="${getAuthUrl(`/api/receipts/charge/${c.id}/pdf`)}" target="_blank" class="btn btn-secondary-sm" title="Ver / Imprimir Recibo"><i data-lucide="printer" style="width:12px;height:12px;"></i> Recibo</a>
                            <button class="btn btn-secondary-sm" onclick="resendReceipt('${c.id}', 'charge')" title="Reenviar"><i data-lucide="send" style="width:12px;height:12px;"></i> Reenviar</button>
                            <button class="btn btn-secondary-sm text-red" onclick="confirmUndoPayment('${c.id}', 'charge')" title="Rechazar/Deshacer"><i data-lucide="trash-2" style="width:12px;height:12px;"></i> Deshacer</button>`;
             }
@@ -1609,8 +1899,17 @@ function renderAdditionalChargesTable() {
         const typeBadge = c.type === 'Multa' ? 'text-red' : 'text-purple';
 
         let chargeAmtDisplay = `<strong>${currency}${c.amount.toFixed(2)}</strong>`;
-        if (c.paid_amount && c.paid_amount > 0 && c.status !== 'Pagado' && c.status !== 'Exonerado') {
-            chargeAmtDisplay = `<strong>${currency}${c.amount.toFixed(2)}</strong><br/><small style="color:#10b981;font-weight:600;font-size:11px;">(Abonado: ${currency}${c.paid_amount.toFixed(2)})</small>`;
+        const hasAbonos = c.abonos && Array.isArray(c.abonos) && c.abonos.length > 0;
+        const abonosBtn = hasAbonos ? `<br/><button type="button" class="btn btn-secondary-sm" onclick="showAbonosHistory('${c.id}')" title="Ver Historial de Abonos" style="padding: 2px 7px; font-size: 11px; margin-top: 4px; display: inline-flex; align-items: center; gap: 4px; color: #0369a1; background: #e0f2fe; border: 1px solid #bae6fd; border-radius: 4px; cursor: pointer; font-weight: 500;"><i data-lucide="history" style="width:11px;height:11px;"></i> ${c.abonos.length} abono${c.abonos.length > 1 ? 's' : ''}</button>` : '';
+
+        if (c.status === 'Pagado') {
+            const totalPaid = c.paid_amount || c.initial_amount || c.amount;
+            chargeAmtDisplay = `<strong>${currency}${totalPaid.toFixed(2)}</strong><br/><small style="color:#10b981;font-weight:600;font-size:11px;">(Total Pagado)</small>${abonosBtn}`;
+        } else if (c.paid_amount && c.paid_amount > 0 && c.status !== 'Exonerado') {
+            const initAmt = c.initial_amount || (c.amount + c.paid_amount);
+            chargeAmtDisplay = `<strong>Saldo: ${currency}${c.amount.toFixed(2)}</strong><br/><small style="color:#64748b;font-size:11px;">Inicial: ${currency}${initAmt.toFixed(2)}</small><br/><small style="color:#10b981;font-weight:600;font-size:11px;">Abonado: ${currency}${c.paid_amount.toFixed(2)}</small>${abonosBtn}`;
+        } else {
+            chargeAmtDisplay = `<strong>${currency}${c.amount.toFixed(2)}</strong>${abonosBtn}`;
         }
 
         row.innerHTML = `
@@ -1902,13 +2201,14 @@ async function handleSaveRulesSettings(e) {
     const late_fee_amount = parseFloat(document.getElementById('config-late-amount').value);
     const default_aliquot_base = parseFloat(document.getElementById('config-default-aliquot').value);
     const currency = document.getElementById('config-currency').value;
+    const reserve_fund_percentage = document.getElementById('config-reserve-percentage') ? parseFloat(document.getElementById('config-reserve-percentage').value) : 5.0;
     const condo_name = document.getElementById('config-condo-name').value;
     const condo_ruc = document.getElementById('config-condo-ruc') ? document.getElementById('config-condo-ruc').value : "";
     const condo_address = document.getElementById('config-condo-address') ? document.getElementById('config-condo-address').value : "";
     const receipt_recipient_type = document.getElementById('config-receipt-recipient').value;
     const app_mode = document.getElementById('config-app-mode').value;
     
-    const res = await saveSettings({ late_fee_day, late_fee_amount, default_aliquot_base, currency, condo_name, condo_ruc, condo_address, receipt_recipient_type, app_mode });
+    const res = await saveSettings({ late_fee_day, late_fee_amount, default_aliquot_base, currency, reserve_fund_percentage, condo_name, condo_ruc, condo_address, receipt_recipient_type, app_mode });
     if (res && res.ok) {
         showToast("Parámetros de reglas guardados.");
         loadAllData();
@@ -1957,42 +2257,172 @@ async function testGoogleConnection() {
 }
 
 // Modal Manual Validation Logic
+function calculateSuggestedLateFee(type, monthDesc, paymentDateStr) {
+    if (type !== 'aliquot' || !monthDesc || !paymentDateStr) return 0.0;
+    
+    const parts = monthDesc.replace('/', ' ').trim().split(/\s+/);
+    if (parts.length < 2) return 0.0;
+    const monthName = parts[0].toLowerCase();
+    const year = parseInt(parts[parts.length - 1], 10);
+    if (!year) return 0.0;
+
+    const monthMap = {
+        'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6,
+        'julio': 7, 'agosto': 8, 'septiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12
+    };
+    const targetMonth = monthMap[monthName];
+    if (!targetMonth) return 0.0;
+
+    const lateDay = parseInt((settingsData && settingsData.late_fee_day) || 15, 10);
+    const lateFeeAmount = parseFloat((settingsData && settingsData.late_fee_amount) || 5.0);
+
+    const pad = (n) => String(n).padStart(2, '0');
+    let limitDayAdjusted = lateDay;
+    if (targetMonth === 2) limitDayAdjusted = Math.min(limitDayAdjusted, 28);
+    else if ([4, 6, 9, 11].includes(targetMonth)) limitDayAdjusted = Math.min(limitDayAdjusted, 30);
+
+    const deadlineStr = `${year}-${pad(targetMonth)}-${pad(limitDayAdjusted)}`;
+
+    if (paymentDateStr > deadlineStr) {
+        return lateFeeAmount;
+    }
+    return 0.0;
+}
+
+function updateModalLateFee() {
+    const type = document.getElementById('modal-item-type').value;
+    const monthDesc = document.getElementById('modal-text-month').innerText;
+    const payDate = document.getElementById('modal-input-payment-date').value;
+    if (type === 'aliquot') {
+        const fee = calculateSuggestedLateFee(type, monthDesc, payDate);
+        document.getElementById('modal-input-late-fee').value = fee.toFixed(2);
+    }
+}
+window.updateModalLateFee = updateModalLateFee;
+
+function checkModalSurplus() {
+    const type = document.getElementById('modal-item-type').value;
+    const container = document.getElementById('modal-surplus-container');
+    if (!container) return;
+
+    if (type !== 'aliquot') {
+        container.style.display = 'none';
+        return;
+    }
+
+    const itemId = document.getElementById('modal-item-id').value;
+    const existingAliquot = aliquotsData.find(a => String(a.id) === String(itemId));
+    const unitId = existingAliquot ? existingAliquot.unit : (document.getElementById('modal-text-unit').innerText.replace('Depto', '').trim());
+    
+    // Find unit base aliquot
+    const unitObj = unitsData.find(u => String(u.id) === String(unitId));
+    const baseAliquot = unitObj ? parseFloat(unitObj.aliquot_base || 25.0) : 25.0;
+    
+    const depositAmount = parseFloat(document.getElementById('modal-input-amount').value) || 0.0;
+    const currency = (settingsData && settingsData.currency) || '$';
+
+    if (depositAmount > baseAliquot) {
+        const surplus = depositAmount - baseAliquot;
+        container.style.display = 'block';
+        
+        // Check if unit has pending debt in additionalChargesData
+        const pendingDebts = additionalChargesData.filter(c => 
+            String(c.unit) === String(unitId) && 
+            c.status === 'Pendiente' && 
+            parseFloat(c.amount || 0) > 0
+        );
+        const totalPendingDebt = pendingDebts.reduce((sum, c) => sum + parseFloat(c.amount || 0), 0);
+        
+        const surplusText = document.getElementById('modal-surplus-text');
+        const debtDesc = document.getElementById('modal-surplus-debt-desc');
+        const optDebt = document.getElementById('modal-surplus-dest-debt');
+        const optFuture = document.getElementById('modal-surplus-dest-future');
+        const debtLabel = document.getElementById('modal-surplus-opt-debt-label');
+
+        surplusText.innerHTML = `El monto depositado (<strong>${currency}${depositAmount.toFixed(2)}</strong>) cubre la alícuota de <strong>${currency}${baseAliquot.toFixed(2)}</strong>. Existe un saldo disponible de <strong>${currency}${surplus.toFixed(2)}</strong>.`;
+
+        if (totalPendingDebt > 0) {
+            debtLabel.style.display = 'flex';
+            const firstDebt = pendingDebts[0];
+            const debtName = firstDebt.description || firstDebt.type;
+            debtDesc.innerText = `Existe una deuda pendiente total de ${currency}${totalPendingDebt.toFixed(2)} (${debtName}: ${currency}${parseFloat(firstDebt.amount).toFixed(2)}).`;
+            optDebt.checked = true;
+        } else {
+            debtLabel.style.display = 'none';
+            optFuture.checked = true;
+        }
+        
+        // Update future aliquots description with next month name
+        const monthDesc = document.getElementById('modal-text-month').innerText;
+        const parts = monthDesc.replace('/', ' ').trim().split(/\s+/);
+        if (parts.length >= 2) {
+            const curMonth = parts[0];
+            const MONTHS = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+            const mIdx = MONTHS.findIndex(m => m.toLowerCase() === curMonth.toLowerCase());
+            const nextM = (mIdx !== -1 && mIdx < 11) ? MONTHS[mIdx + 1] : "Siguiente Mes";
+            document.getElementById('modal-surplus-future-desc').innerText = `Se abonará el saldo a la alícuota de ${nextM} y meses posteriores.`;
+        }
+        if (window.lucide) lucide.createIcons();
+    } else {
+        container.style.display = 'none';
+    }
+}
+window.checkModalSurplus = checkModalSurplus;
+
 function openManualValidationModal(id, type, unit, monthDesc, amount) {
     document.getElementById('modal-item-id').value = id;
     document.getElementById('modal-item-type').value = type;
     document.getElementById('modal-text-unit').innerText = `Depto ${unit}`;
     document.getElementById('modal-text-month').innerText = monthDesc;
-    document.getElementById('modal-text-amount').innerText = `${settingsData.currency || '$'}${amount.toFixed(2)}`;
-    document.getElementById('modal-input-amount').value = amount.toFixed(2);
-    
     let existingItem = null;
     if (type === 'aliquot') {
         existingItem = aliquotsData.find(a => String(a.id) === String(id));
     } else {
         existingItem = additionalChargesData.find(c => String(c.id) === String(id));
     }
-    
-    // Set payment date from voucher/deposit if available, else today
-    if (existingItem && existingItem.payment_date) {
-        document.getElementById('modal-input-payment-date').value = existingItem.payment_date;
-    } else {
-        document.getElementById('modal-input-payment-date').value = new Date().toISOString().split('T')[0];
+
+    const hasPreviousAbonos = Boolean(
+        existingItem &&
+        existingItem.status === 'Pendiente' &&
+        ((existingItem.paid_amount && Number(existingItem.paid_amount) > 0) ||
+         (existingItem.abonos && Array.isArray(existingItem.abonos) && existingItem.abonos.length > 0))
+    );
+
+    let initialAmount = (existingItem && existingItem.voucher_amount) ? Number(existingItem.voucher_amount) : amount;
+    if (!hasPreviousAbonos && type === 'charge' && existingItem && existingItem.reference && (!existingItem.voucher_amount)) {
+        const bankTx = (bankStatementData || []).find(b => String(b.reference).trim().toLowerCase() === String(existingItem.reference).trim().toLowerCase());
+        if (bankTx && bankTx.amount) {
+            initialAmount = Number(bankTx.amount);
+        }
     }
+    document.getElementById('modal-text-amount').innerText = `${settingsData.currency || '$'}${Number(initialAmount).toFixed(2)}`;
+    document.getElementById('modal-input-amount').value = Number(initialAmount).toFixed(2);
     
-    // Suggest reference from voucher if available, else default manual reference
-    if (existingItem && existingItem.reference) {
+    // Set payment date: for a new individual abono use today; otherwise use existing single date if valid
+    let effectiveDate = new Date().toISOString().split('T')[0];
+    if (!hasPreviousAbonos && existingItem && existingItem.payment_date && !String(existingItem.payment_date).includes(',')) {
+        effectiveDate = existingItem.payment_date;
+    }
+    document.getElementById('modal-input-payment-date').value = effectiveDate;
+    
+    // Suggest reference: for a new individual abono generate a fresh reference so previous ones are not overwritten
+    if (!hasPreviousAbonos && existingItem && existingItem.reference) {
         document.getElementById('modal-input-reference').value = existingItem.reference;
     } else {
         document.getElementById('modal-input-reference').value = `MAN-${intDate()}`;
     }
     
-    // Suggest calculated late fee from voucher date if available
-    if (existingItem && existingItem.late_fee !== undefined && existingItem.late_fee !== null) {
+    // Suggest calculated late fee from actual payment date
+    if (type === 'aliquot') {
+        const fee = calculateSuggestedLateFee(type, monthDesc, effectiveDate);
+        document.getElementById('modal-input-late-fee').value = fee.toFixed(2);
+    } else if (existingItem && existingItem.late_fee !== undefined && existingItem.late_fee !== null) {
         document.getElementById('modal-input-late-fee').value = Number(existingItem.late_fee).toFixed(2);
     } else {
         document.getElementById('modal-input-late-fee').value = "0.00";
     }
     
+    checkModalSurplus();
     document.getElementById('modal-reconcile-manual').classList.add('open');
 }
 
@@ -2009,18 +2439,22 @@ async function handleSubmitManualValidation(e) {
     const late_fee = parseFloat(document.getElementById('modal-input-late-fee').value);
     const amount = parseFloat(document.getElementById('modal-input-amount').value);
     const receipt_recipient = document.getElementById('modal-input-recipient').value;
+    const surplusDestEl = document.querySelector('input[name="modal-surplus-destination"]:checked');
+    const surplus_destination = surplusDestEl ? surplusDestEl.value : 'future_aliquots';
 
     try {
         const res = await fetch('/api/reconcile-manual', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, type, reference, payment_date, late_fee, amount, receipt_recipient })
+            body: JSON.stringify({ id, type, reference, payment_date, late_fee, amount, receipt_recipient, surplus_destination })
         });
         
         if (res.ok) {
+            const result = await res.json();
             showToast("Pago validado manualmente. Recibo PDF generado.");
             closeManualValidationModal();
             loadAllData();
+            promptSendReceiptAfterReconcile(result.item_id || id, result.item_type || type, result.unit_id, result.receipt_url);
         } else {
             const err = await res.json();
             showToast(err.detail || "Error al validar el pago.", "error");
@@ -2029,6 +2463,39 @@ async function handleSubmitManualValidation(e) {
         showToast("Error de comunicación.", "error");
     }
 }
+
+function promptSendReceiptAfterReconcile(itemId, itemType, unitId, receiptUrl) {
+    const modal = document.getElementById('modal-confirm-send-receipt');
+    if (!modal || !itemId) return;
+
+    const msgEl = document.getElementById('confirm-send-receipt-msg');
+    if (msgEl) {
+        const unitText = unitId ? ` para el <strong>Depto ${escapeHtml(String(unitId))}</strong>` : '';
+        msgEl.innerHTML = `El recibo PDF oficial${unitText} ha sido generado correctamente. ¿Deseas enviarlo ahora al residente por Correo y WhatsApp?`;
+    }
+
+    const previewBtn = document.getElementById('confirm-send-receipt-preview');
+    if (previewBtn) {
+        if (receiptUrl) {
+            previewBtn.href = getAuthUrl(receiptUrl);
+            previewBtn.style.display = 'inline-flex';
+        } else {
+            previewBtn.style.display = 'none';
+        }
+    }
+
+    const yesBtn = document.getElementById('btn-confirm-send-receipt-yes');
+    if (yesBtn) {
+        yesBtn.onclick = async () => {
+            closeModal('modal-confirm-send-receipt');
+            await resendReceipt(itemId, itemType || 'aliquot');
+        };
+    }
+
+    openModal('modal-confirm-send-receipt');
+    if (window.lucide) lucide.createIcons();
+}
+window.promptSendReceiptAfterReconcile = promptSendReceiptAfterReconcile;
 
 // Helper intDate
 function intDate() {
@@ -2069,6 +2536,18 @@ Departamento: 701
 Monto: 50.00`;
         fileSimName = "transferencia_ascensor_extra.jpg";
     }
+    else if (caseType === 'saldo') {
+        msgInput.value = "Hola, cuánto debo en el Depto 701?";
+        fileSimName = "";
+    }
+    else if (caseType === 'areas') {
+        msgInput.value = "Cuáles son las áreas comunales disponibles y sus normas?";
+        fileSimName = "";
+    }
+    else if (caseType === 'certificado') {
+        msgInput.value = "Deseo mi certificado de no adeudar Depto 106";
+        fileSimName = "";
+    }
     
     // Simulate file attachment
     if (fileSimName) {
@@ -2079,6 +2558,19 @@ Monto: 50.00`;
         const badge = document.getElementById('chat-file-badge');
         document.getElementById('file-name-text').innerText = fileSimName;
         badge.style.display = 'inline-flex';
+    } else {
+        clearAttachedFile();
+    }
+}
+
+function sendQuickBotMessage(txt) {
+    const input = document.getElementById('chat-message-text');
+    if (input) {
+        input.value = txt;
+        const form = document.getElementById('form-whatsapp-chat');
+        if (form) {
+            form.dispatchEvent(new Event('submit', { cancelable: true }));
+        }
     }
 }
 
@@ -2140,7 +2632,17 @@ async function handleSendWhatsapp(e) {
         if (res.ok) {
             const result = await res.json();
             
-            if (result.status === 'success') {
+            if (result.status === 'bot_reply') {
+                // Conversational resident self-service response
+                let formattedMsg = escapeHtml(result.message || '')
+                    .replace(/\n/g, '<br/>')
+                    .replace(/\*([^\*]+)\*/g, '<b>$1</b>')
+                    .replace(/_([^_]+)_/g, '<i>$1</i>')
+                    .replace(/`([^`]+)`/g, '<code>$1</code>');
+                
+                appendChatMessage(`<b>[ASISTENTE]</b><br/><br/>${formattedMsg}`, 'incoming', null, result.action_url);
+            }
+            else if (result.status === 'success') {
                 // Bot success response
                 const botReply = `<b>[ASISTENTE] ✅ CONCILIACIÓN AUTOMÁTICA EXITOSA</b><br/><br/>
                 ${result.message}<br/><br/>
@@ -2157,6 +2659,14 @@ async function handleSendWhatsapp(e) {
                 
                 appendChatMessage(botReply, 'incoming', null, result.receipt_url);
                 showToast("Comprobante conciliado y validado en banco.");
+                if (result.item_id) {
+                    promptSendReceiptAfterReconcile(
+                        result.item_id,
+                        result.item_type || 'aliquot',
+                        result.unit_id || (result.details && result.details.unidad),
+                        result.receipt_url
+                    );
+                }
             } 
             else if (result.status === 'manual_validation') {
                 // Bot manual validation warning response
@@ -2211,7 +2721,7 @@ function appendChatMessage(text, direction, fileName = null, receiptUrl = null, 
     let receiptBtnHtml = '';
     if (receiptUrl) {
         receiptBtnHtml = `
-            <a href="${receiptUrl}" target="_blank" class="btn-chat-receipt">
+            <a href="${getAuthUrl(receiptUrl)}" target="_blank" class="btn-chat-receipt">
                 <i data-lucide="file-text" style="width:14px;height:14px;"></i>
                 Descargar Recibo Oficial (PDF)
             </a>
@@ -2301,9 +2811,14 @@ function handleStatementFile(file) {
 
 function clearStatementFile() {
     statementUploadedFile = null;
-    document.getElementById('statement-file-input').value = '';
-    document.getElementById('statement-file-info').style.display = 'none';
-    document.getElementById('statement-upload-zone').style.display = 'flex';
+    const finput = document.getElementById('statement-file-input');
+    if (finput) finput.value = '';
+    const finfo = document.getElementById('statement-file-info');
+    if (finfo) finfo.style.display = 'none';
+    const fzone = document.getElementById('statement-upload-zone');
+    if (fzone) fzone.style.display = 'flex';
+    const detBox = document.getElementById('statement-detected-bank-box');
+    if (detBox) detBox.style.display = 'none';
 }
 
 async function uploadStatementFile() {
@@ -2327,7 +2842,8 @@ async function uploadStatementFile() {
 
         if (res.ok) {
             const result = await res.json();
-            showToast(`Estado de cuenta cargado. ${result.added} transacciones nuevas, ${result.duplicates} duplicados omitidos.`);
+            const bankMsg = result.detected_bank ? ` Formato detectado: ${result.detected_bank}.` : '';
+            showToast(`Estado de cuenta procesado con éxito.${bankMsg} ${result.added} transacciones nuevas, ${result.duplicates} duplicados omitidos.`, "success");
             clearStatementFile();
             closeModal('modal-upload-statement');
             loadAllData();
@@ -2554,14 +3070,13 @@ async function reconcileSelectedPair() {
             const result = await res.json();
             showToast("Vinculación y conciliación exitosa. Recibo PDF generado.");
             clearReconciliationSelection();
-            
-            // If aliquot, check if PDF receipt URL is available and offer download
-            if (result.receipt_url) {
-                // Open receipt in new tab
-                window.open(result.receipt_url, '_blank');
-            }
-            
             loadAllData();
+            promptSendReceiptAfterReconcile(
+                result.item_id || selectedPayment.id,
+                result.item_type || selectedPayment.type,
+                result.unit_id,
+                result.receipt_url
+            );
         } else {
             const err = await res.json();
             showToast(err.detail || "Error al realizar la conciliación.", "error");
@@ -2576,6 +3091,333 @@ async function reconcileSelectedPair() {
     lucide.createIcons();
 }
 
+// ==========================================
+// PHASE 2: TREASURY AND SMART AUTO-RECONCILIATION
+// ==========================================
+
+async function fetchTreasurySummary() {
+    try {
+        const res = await fetch('/api/treasury/summary');
+        if (res.ok) {
+            treasuryData = await res.json();
+            renderTreasuryCards();
+        }
+    } catch (err) {
+        console.error("Error fetching treasury summary:", err);
+    }
+}
+
+function renderTreasuryCards() {
+    const currency = settingsData.currency || '$';
+    const opFundEl = document.getElementById('treasury-operating-fund');
+    const resFundEl = document.getElementById('treasury-reserve-fund');
+    const resPctEl = document.getElementById('treasury-reserve-pct');
+    const pettyEl = document.getElementById('treasury-petty-cash');
+    const pettyBadgeEl = document.getElementById('petty-cash-current-badge');
+
+    if (opFundEl) opFundEl.innerText = `${currency}${(treasuryData.operating_fund || 0).toFixed(2)}`;
+    if (resFundEl) resFundEl.innerText = `${currency}${(treasuryData.reserve_fund || 0).toFixed(2)}`;
+    if (resPctEl) resPctEl.innerText = treasuryData.reserve_fund_percentage !== undefined ? treasuryData.reserve_fund_percentage : 5;
+    if (pettyEl) pettyEl.innerText = `${currency}${(treasuryData.petty_cash_balance || 0).toFixed(2)}`;
+    if (pettyBadgeEl) pettyBadgeEl.innerText = `Saldo: ${currency}${(treasuryData.petty_cash_balance || 0).toFixed(2)}`;
+}
+
+async function fetchPettyCash() {
+    try {
+        const res = await fetch('/api/treasury/petty-cash');
+        if (res.ok) {
+            pettyCashData = await res.json();
+            renderPettyCashTable();
+        }
+    } catch (err) {
+        console.error("Error fetching petty cash:", err);
+    }
+}
+
+function renderPettyCashTable() {
+    const tbody = document.getElementById('petty-cash-table-body');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+    const currency = settingsData.currency || '$';
+
+    if (!pettyCashData || pettyCashData.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 25px;">No hay movimientos de caja chica registrados.</td></tr>`;
+        return;
+    }
+
+    pettyCashData.forEach(tx => {
+        const tr = document.createElement('tr');
+        const isEgreso = tx.type === 'Egreso';
+        const typeBadge = isEgreso 
+            ? `<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.25);">Egreso</span>`
+            : `<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.25);">Ingreso</span>`;
+        const amountSign = isEgreso ? `-${currency}${tx.amount.toFixed(2)}` : `+${currency}${tx.amount.toFixed(2)}`;
+        const amountColor = isEgreso ? '#f87171' : '#34d399';
+
+        tr.innerHTML = `
+            <td>${escapeHtml(tx.date || '')}</td>
+            <td>${typeBadge}</td>
+            <td style="font-weight: 600; color: ${amountColor};">${amountSign}</td>
+            <td><span class="badge badge-purple" style="font-size: 0.75rem;">${escapeHtml(tx.category || '')}</span></td>
+            <td>${escapeHtml(tx.concept || '')}</td>
+            <td>${escapeHtml(tx.voucher || '-')}</td>
+            <td>${escapeHtml(tx.responsible || '-')}</td>
+            <td>
+                <button class="btn btn-secondary-sm" style="padding: 3px 7px; color: #f87171; border-color: rgba(239, 68, 68, 0.2);" onclick="deletePettyCash(${tx.id})" title="Eliminar movimiento">
+                    <i data-lucide="trash-2" style="width: 12px; height: 12px;"></i>
+                </button>
+            </td>
+        `;
+        tbody.appendChild(tr);
+    });
+    lucide.createIcons();
+}
+
+async function openPettyCashHistoryModal() {
+    await fetchPettyCash();
+    openModal('modal-view-petty-cash');
+}
+
+async function handlePettyCashSubmit(e) {
+    e.preventDefault();
+    const type = document.getElementById('petty-type').value;
+    const amount = parseFloat(document.getElementById('petty-amount').value);
+    const date = document.getElementById('petty-date').value;
+    const category = document.getElementById('petty-category').value;
+    const concept = document.getElementById('petty-concept').value;
+    const voucher = document.getElementById('petty-voucher').value;
+    const responsible = document.getElementById('petty-responsible').value;
+
+    try {
+        const res = await fetch('/api/treasury/petty-cash', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type, amount, date, category, concept, voucher, responsible })
+        });
+
+        if (res.ok) {
+            showToast("Movimiento de caja chica registrado con éxito.");
+            document.getElementById('form-add-petty-cash').reset();
+            const todayStr = new Date().toISOString().split('T')[0];
+            document.getElementById('petty-date').value = todayStr;
+            closeModal('modal-add-petty-cash');
+            await fetchTreasurySummary();
+            await fetchPettyCash();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al registrar movimiento.", "error");
+        }
+    } catch (err) {
+        showToast("Error de comunicación.", "error");
+    }
+}
+
+async function deletePettyCash(id) {
+    if (!confirm("¿Está seguro de eliminar este vale/movimiento de caja chica?")) return;
+    try {
+        const res = await fetch(`/api/treasury/petty-cash/${id}`, {
+            method: 'DELETE'
+        });
+        if (res.ok) {
+            showToast("Movimiento eliminado de caja chica.");
+            await fetchTreasurySummary();
+            await fetchPettyCash();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al eliminar movimiento.", "error");
+        }
+    } catch (err) {
+        showToast("Error de comunicación.", "error");
+    }
+}
+
+async function fetchReconciliationSuggestions() {
+    try {
+        const res = await fetch('/api/bank/reconciliation-suggestions');
+        if (res.ok) {
+            smartSuggestionsData = await res.json();
+            renderReconciliationSuggestions();
+        }
+    } catch (err) {
+        console.error("Error fetching reconciliation suggestions:", err);
+    }
+}
+
+function renderReconciliationSuggestions() {
+    const container = document.getElementById('smart-suggestions-container');
+    const badgeCount = document.getElementById('badge-smart-sug-count');
+    const highCountEl = document.getElementById('smart-sug-high-count');
+    const btnAutoAll = document.getElementById('btn-auto-reconcile-all');
+
+    if (!container) return;
+    container.innerHTML = '';
+    const currency = settingsData.currency || '$';
+
+    const totalCount = smartSuggestionsData ? smartSuggestionsData.length : 0;
+    const highMatches = smartSuggestionsData ? smartSuggestionsData.filter(s => s.score >= 80) : [];
+    
+    if (badgeCount) badgeCount.innerText = `${totalCount} sugerencias`;
+    if (highCountEl) highCountEl.innerText = highMatches.length;
+    if (btnAutoAll) btnAutoAll.disabled = highMatches.length === 0;
+
+    if (!smartSuggestionsData || smartSuggestionsData.length === 0) {
+        container.innerHTML = `
+            <div style="padding: 24px; text-align: center; color: var(--text-muted); background: rgba(255, 255, 255, 0.02); border-radius: 8px; border: 1px dashed var(--border-glass);">
+                <i data-lucide="check-circle" style="width: 32px; height: 32px; color: #10b981; margin-bottom: 8px;"></i>
+                <p style="font-weight: 500; margin: 0; color: #e2e8f0;">No hay sugerencias automáticas pendientes</p>
+                <span style="font-size: 0.8rem; color: #94a3b8;">Todos los movimientos bancarios están conciliados o no se encontraron coincidencias automáticas de alta certeza.</span>
+            </div>
+        `;
+        lucide.createIcons();
+        return;
+    }
+
+    smartSuggestionsData.forEach(sug => {
+        const card = document.createElement('div');
+        card.className = 'glass-card';
+        card.style.padding = '14px 18px';
+        card.style.display = 'flex';
+        card.style.justifyContent = 'space-between';
+        card.style.alignItems = 'center';
+        card.style.flexWrap = 'wrap';
+        card.style.gap = '15px';
+        card.style.border = sug.score >= 80 ? '1px solid rgba(16, 185, 129, 0.35)' : '1px solid var(--border-glass)';
+
+        const scoreBadgeStyle = sug.score >= 80 
+            ? 'background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3);'
+            : (sug.score >= 60 
+                ? 'background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3);'
+                : 'background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.3);');
+
+        const reasonsHtml = (sug.match_reasons || []).map(r => 
+            `<span style="font-size: 0.72rem; padding: 2px 7px; border-radius: 4px; background: rgba(99, 102, 241, 0.15); color: #c7d2fe; border: 1px solid rgba(99, 102, 241, 0.25); display: inline-flex; align-items: center; gap: 3px;">
+                <i data-lucide="check" style="width: 10px; height: 10px;"></i> ${escapeHtml(r)}
+            </span>`
+        ).join(' ');
+
+        card.innerHTML = `
+            <div style="display: flex; align-items: center; gap: 15px; flex: 1; min-width: 320px;">
+                <div style="text-align: center; min-width: 65px;">
+                    <span class="badge" style="${scoreBadgeStyle} font-size: 0.85rem; font-weight: 700; padding: 4px 8px; border-radius: 6px; display: block;">
+                        ${sug.score}%
+                    </span>
+                    <span style="font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; margin-top: 3px; display: block;">
+                        ${sug.confidence_level}
+                    </span>
+                </div>
+
+                <div style="flex: 1;">
+                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                        <span style="font-weight: 600; color: #60a5fa; font-size: 0.95rem;">
+                            <i data-lucide="landmark" style="width: 14px; height: 14px; vertical-align: middle;"></i> Ref: ${escapeHtml(sug.bank_reference)}
+                        </span>
+                        <span style="color: var(--text-muted); font-size: 0.8rem;">(${escapeHtml(sug.bank_date || '')})</span>
+                        <span style="font-weight: 700; color: #34d399; font-size: 0.95rem;">${currency}${sug.bank_amount.toFixed(2)}</span>
+                    </div>
+                    <div style="color: var(--text-muted); font-size: 0.8rem; margin: 3px 0 6px 0; max-width: 450px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                        ${escapeHtml(sug.bank_detail || '')}
+                    </div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 5px;">
+                        ${reasonsHtml}
+                    </div>
+                </div>
+
+                <div style="display: flex; align-items: center; color: var(--text-muted); padding: 0 5px;">
+                    <i data-lucide="arrow-right" style="width: 18px; height: 18px; color: var(--accent-light);"></i>
+                </div>
+
+                <div style="min-width: 180px;">
+                    <div style="font-weight: 600; color: #e2e8f0; font-size: 0.9rem;">
+                        <i data-lucide="home" style="width: 13px; height: 13px; vertical-align: middle; color: #a5b4fc;"></i> Depto ${escapeHtml(sug.unit)}
+                    </div>
+                    <div style="color: var(--accent-light); font-size: 0.8rem; font-weight: 500;">
+                        ${escapeHtml(sug.target_label || '')}
+                    </div>
+                    <div style="color: var(--text-muted); font-size: 0.78rem;">
+                        ${escapeHtml(sug.resident_name || '')}
+                    </div>
+                </div>
+            </div>
+
+            <div>
+                <button class="btn btn-primary" style="padding: 7px 14px; font-size: 0.82rem;" onclick="reconcileSingleSmartSuggestion('${escapeHtml(sug.suggestion_id)}')">
+                    <i data-lucide="check-check"></i> Conciliar
+                </button>
+            </div>
+        `;
+        container.appendChild(card);
+    });
+    lucide.createIcons();
+}
+
+async function runSmartAutoReconciliation() {
+    const highMatches = smartSuggestionsData ? smartSuggestionsData.filter(s => s.score >= 80) : [];
+    if (highMatches.length === 0) {
+        showToast("No hay sugerencias con certeza >= 80% para conciliar automáticamente.", "warning");
+        return;
+    }
+
+    if (!confirm(`¿Deseas conciliar automáticamente las ${highMatches.length} transacciones de alta certeza (>= 80%) y generar los comprobantes oficiales PDF?`)) {
+        return;
+    }
+
+    const btnAutoAll = document.getElementById('btn-auto-reconcile-all');
+    if (btnAutoAll) {
+        btnAutoAll.disabled = true;
+        btnAutoAll.innerHTML = '<i data-lucide="loader-2" class="spin"></i> Conciliando...';
+    }
+
+    try {
+        const res = await fetch('/api/bank/auto-reconcile-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ min_score: 80, receipt_recipient: settingsData.receipt_recipient_type || "inquilino" })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            showToast(`Auto-conciliación completada: ${data.reconciled_count} registros conciliados con éxito.`, "success");
+            await loadAllData();
+            await fetchTreasurySummary();
+            await fetchReconciliationSuggestions();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error en auto-conciliación por lote.", "error");
+        }
+    } catch (err) {
+        showToast("Error de conexión con el servidor.", "error");
+    } finally {
+        if (btnAutoAll) {
+            btnAutoAll.disabled = false;
+            btnAutoAll.innerHTML = `<i data-lucide="sparkles"></i> Auto-Conciliar Alta Certeza (>= 80%) (<span id="smart-sug-high-count">${highMatches.length}</span>)`;
+            lucide.createIcons();
+        }
+    }
+}
+
+async function reconcileSingleSmartSuggestion(sugId) {
+    try {
+        const res = await fetch('/api/bank/auto-reconcile-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ selected_suggestion_ids: [sugId], receipt_recipient: settingsData.receipt_recipient_type || "inquilino" })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            showToast(`Conciliación exitosa. Recibo PDF oficial generado.`, "success");
+            await loadAllData();
+            await fetchTreasurySummary();
+            await fetchReconciliationSuggestions();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al conciliar la sugerencia.", "error");
+        }
+    } catch (err) {
+        showToast("Error de conexión con el servidor.", "error");
+    }
+}
+
 // Reports Exports Redirects
 function exportAliquotsCsv() {
     window.location.href = getAuthUrl('/api/aliquots/export/csv');
@@ -2586,7 +3428,12 @@ function exportExpensesCsv() {
 }
 
 function exportDebtorsCsv() {
-    window.location.href = getAuthUrl('/api/debtors/export/csv');
+    const unit = (document.getElementById('debtors-filter-unit')?.value || '').trim();
+    const search = (document.getElementById('debtors-filter-search')?.value || '').trim();
+    const params = new URLSearchParams();
+    if (unit) params.set('unit', unit);
+    if (search) params.set('search', search);
+    window.location.href = getAuthUrl(`/api/debtors/export/csv?${params.toString()}`);
 }
 
 function exportFinancialPdf() {
@@ -2598,11 +3445,13 @@ async function handleUploadReceiptManual(e) {
     const fileInput = document.getElementById('receipt-manual-file');
     const textInput = document.getElementById('receipt-manual-text');
     const unitSelect = document.getElementById('receipt-manual-unit');
+    const amountInput = document.getElementById('receipt-manual-amount');
     const btn = e.target.querySelector('button[type="submit"]');
 
     const file = fileInput.files[0];
     const message = textInput.value;
     const unit = unitSelect ? unitSelect.value : "";
+    const manualAmount = amountInput && amountInput.value.trim() !== "" ? amountInput.value.trim() : null;
 
     btn.disabled = true;
     btn.innerText = "Procesando...";
@@ -2615,6 +3464,9 @@ async function handleUploadReceiptManual(e) {
     if (unit) {
         formData.append('unit', unit);
     }
+    if (manualAmount !== null) {
+        formData.append('amount', manualAmount);
+    }
 
     try {
         const res = await fetch('/api/upload-receipt', {
@@ -2626,6 +3478,11 @@ async function handleUploadReceiptManual(e) {
             const result = await res.json();
             if (result.status === 'success') {
                 showToast(`Comprobante procesado: Conciliación automática exitosa!`);
+                document.getElementById('form-upload-receipt-manual').reset();
+                closeModal('modal-upload-receipt-manual');
+                loadAllData();
+                promptSendReceiptAfterReconcile(result.item_id, result.item_type || 'aliquot', result.unit_id, result.receipt_url);
+                return;
             } else if (result.status === 'manual_validation') {
                 showToast(`Comprobante registrado: Referencia pendiente de confirmación bancaria (Validación Manual).`, 'warning');
             } else {
@@ -2739,13 +3596,30 @@ function renderUnitsTable() {
     tbody.innerHTML = "";
     const currency = settingsData.currency || '$';
 
-    if (unitsData.length === 0) {
-        tbody.innerHTML = getTableEmptyStateHtml(5, 'home', 'No hay departamentos registrados.', 'Registra una unidad usando el formulario o carga un archivo masivo.');
+    const unitFilter = (document.getElementById('units-filter-unit')?.value || '').trim().toLowerCase();
+    const searchFilter = (document.getElementById('units-filter-search')?.value || '').trim().toLowerCase();
+
+    let filtered = unitsData;
+    if (selectedBuildingFilter) {
+        filtered = filtered.filter(u => u.building_id === selectedBuildingFilter);
+    }
+    if (unitFilter) {
+        filtered = filtered.filter(u => String(u.id || '').toLowerCase().includes(unitFilter));
+    }
+    if (searchFilter) {
+        filtered = filtered.filter(u => 
+            String(u.owner || '').toLowerCase().includes(searchFilter) ||
+            String(u.tenant || '').toLowerCase().includes(searchFilter)
+        );
+    }
+
+    if (filtered.length === 0) {
+        tbody.innerHTML = getTableEmptyStateHtml(5, 'home', 'No se encontraron departamentos.', 'Intenta ajustar los criterios de búsqueda.');
         lucide.createIcons();
         return;
     }
 
-    unitsData.forEach(u => {
+    filtered.forEach(u => {
         const row = document.createElement('tr');
         
         const ownerContact = [
@@ -2758,8 +3632,17 @@ function renderUnitsTable() {
             u.email2 ? `Mail: ${u.email2}` : ''
         ].filter(x => x).join('<br/>');
 
+        const bName = getBuildingName(u.building_id);
+        const floorInfo = (u.floor !== null && u.floor !== undefined) ? `<div style="font-size:0.75rem; color:var(--text-muted);">Piso ${u.floor}</div>` : '';
+        const aliquotPct = u.aliquot_percentage ? `<div style="font-size:0.72rem; color:var(--accent-light);">${u.aliquot_percentage}% alíc.</div>` : '';
+
         row.innerHTML = `
             <td><strong>${u.id}</strong></td>
+            <td>
+                <span class="badge" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc; font-weight: 500;">${bName}</span>
+                ${floorInfo}
+                ${aliquotPct}
+            </td>
             <td>
                 <div><b>${u.owner}</b></div>
                 <div style="font-size:0.75rem; color:var(--text-muted);">${ownerContact || '-'}</div>
@@ -2790,6 +3673,13 @@ function editUnit(id) {
     editingUnitId = id;
     document.getElementById('unit-id').value = u.id;
     document.getElementById('unit-id').readOnly = true;
+    const bSelect = document.getElementById('unit-building-id');
+    if (bSelect) bSelect.value = u.building_id || 'TORRE-6';
+    const floorInput = document.getElementById('unit-floor');
+    if (floorInput) floorInput.value = (u.floor !== null && u.floor !== undefined) ? u.floor : '';
+    const aliquotInput = document.getElementById('unit-aliquot-percentage');
+    if (aliquotInput) aliquotInput.value = (u.aliquot_percentage !== null && u.aliquot_percentage !== undefined) ? u.aliquot_percentage : '';
+
     document.getElementById('unit-owner').value = u.owner;
     document.getElementById('unit-cedula-owner').value = u.cedula_owner || '';
     document.getElementById('unit-phone1').value = u.phone1 || '';
@@ -2812,6 +3702,10 @@ function cancelUnitEdit() {
     editingUnitId = null;
     document.getElementById('form-add-unit').reset();
     document.getElementById('unit-id').readOnly = false;
+    const floorInput = document.getElementById('unit-floor');
+    if (floorInput) floorInput.value = '';
+    const aliquotInput = document.getElementById('unit-aliquot-percentage');
+    if (aliquotInput) aliquotInput.value = '';
     document.getElementById('department-form-title').innerHTML = `<i data-lucide="home"></i> Registrar Departamento`;
     document.getElementById('btn-cancel-edit-unit').style.display = 'none';
     document.getElementById('btn-submit-unit').innerText = 'Guardar Departamento';
@@ -2844,6 +3738,12 @@ async function deleteUnit(id) {
 async function handleAddUnit(e) {
     e.preventDefault();
     const id = document.getElementById('unit-id').value;
+    const building_id = document.getElementById('unit-building-id')?.value || 'TORRE-6';
+    const floorRaw = document.getElementById('unit-floor')?.value;
+    const floor = (floorRaw !== "" && floorRaw !== undefined) ? parseInt(floorRaw, 10) : null;
+    const aliquotRaw = document.getElementById('unit-aliquot-percentage')?.value;
+    const aliquot_percentage = (aliquotRaw !== "" && aliquotRaw !== undefined) ? parseFloat(aliquotRaw) : null;
+
     const owner = document.getElementById('unit-owner').value;
     const cedula_owner = document.getElementById('unit-cedula-owner').value;
     const phone1 = document.getElementById('unit-phone1').value;
@@ -2858,7 +3758,11 @@ async function handleAddUnit(e) {
         const res = await fetch('/api/units', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, owner, phone1, email1, tenant, phone2, email2, cedula_owner, cedula_tenant, receipt_recipient_type })
+            body: JSON.stringify({
+                id, owner, phone1, email1, tenant, phone2, email2,
+                cedula_owner, cedula_tenant, receipt_recipient_type,
+                building_id, floor, aliquot_percentage
+            })
         });
 
         if (res.ok) {
@@ -3282,42 +4186,37 @@ function setLoginMode(mode) {
     const tabsContainer = document.getElementById('login-form-tabs');
 
     if (mode === 'login') {
-        if (loginForm) loginForm.style.display = 'block';
+        if (loginForm) loginForm.style.display = 'flex';
         if (recoverForm) recoverForm.style.display = 'none';
         if (resetForm) resetForm.style.display = 'none';
         if (tabLogin) tabLogin.classList.add('active');
         if (tabRecover) tabRecover.classList.remove('active');
         if (tabsContainer) tabsContainer.style.display = 'flex';
         if (subtitle) subtitle.innerText = "Ingresa tus credenciales para acceder al sistema";
+
+        const currentRecoverIdent = document.getElementById('recover-identifier') ? document.getElementById('recover-identifier').value.trim() : '';
+        const loginIdent = document.getElementById('login-identifier');
+        if (loginIdent && currentRecoverIdent && !loginIdent.value.trim()) {
+            loginIdent.value = currentRecoverIdent;
+        }
     } else if (mode === 'recover') {
         if (loginForm) loginForm.style.display = 'none';
-        if (recoverForm) recoverForm.style.display = 'block';
+        if (recoverForm) recoverForm.style.display = 'flex';
         if (resetForm) resetForm.style.display = 'none';
         if (tabLogin) tabLogin.classList.remove('active');
         if (tabRecover) tabRecover.classList.add('active');
         if (tabsContainer) tabsContainer.style.display = 'flex';
         if (subtitle) subtitle.innerText = "Solicita una clave temporal de acceso";
 
-        // Sync role, cedula, and email from login form if present
-        const currentRole = document.getElementById('login-role') ? document.getElementById('login-role').value : 'superadmin';
-        const currentCedula = document.getElementById('login-cedula') ? document.getElementById('login-cedula').value : '';
-        const currentEmail = document.getElementById('login-email') ? document.getElementById('login-email').value : '';
-        
-        const recoverRole = document.getElementById('recover-role');
-        const recoverCedula = document.getElementById('recover-cedula');
-        const recoverEmail = document.getElementById('recover-email');
-        
-        if (recoverRole) recoverRole.value = currentRole;
-        if (recoverCedula && currentCedula) recoverCedula.value = currentCedula;
-        if (recoverEmail && currentEmail) recoverEmail.value = currentEmail;
-        
-        if (currentRole === 'superadmin' || currentRole === 'admin') {
-            onRecoverRoleChange();
+        const currentIdent = document.getElementById('login-identifier') ? document.getElementById('login-identifier').value.trim() : '';
+        const recoverIdent = document.getElementById('recover-identifier');
+        if (recoverIdent && currentIdent) {
+            recoverIdent.value = currentIdent;
         }
     } else if (mode === 'reset') {
         if (loginForm) loginForm.style.display = 'none';
         if (recoverForm) recoverForm.style.display = 'none';
-        if (resetForm) resetForm.style.display = 'block';
+        if (resetForm) resetForm.style.display = 'flex';
         if (tabsContainer) tabsContainer.style.display = 'none';
         if (subtitle) subtitle.innerText = "Establece tu nueva contraseña permanente";
     }
@@ -3354,7 +4253,13 @@ async function handleLoginSubmit(e) {
         const res = await fetch('/api/auth/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ identifier, password })
+            body: JSON.stringify({
+                identifier: identifier,
+                username: identifier,
+                cedula: identifier,
+                email: identifier,
+                password: password
+            })
         });
 
         const data = await res.json();
@@ -3365,6 +4270,9 @@ async function handleLoginSubmit(e) {
                 token_type: data.token_type
             };
             localStorage.setItem('currentUser', JSON.stringify(currentUser));
+            if (data.access_token) {
+                document.cookie = `access_token=${encodeURIComponent(data.access_token)}; path=/; max-age=86400; SameSite=Lax`;
+            }
             
             showToast(`¡Bienvenido, ${currentUser.name}!`);
             toggleLoginScreen(false);
@@ -3445,19 +4353,6 @@ async function handleRecoverSubmit(e) {
         showToast(errorMsg, "error");
     }
 }
-                showToast("Clave temporal enviada a tu correo.");
-            }
-        } else {
-            const errorMsg = data.detail || "Datos incorrectos. Verifique su cédula, correo y rol.";
-            showLoginAlert(errorMsg, "error");
-            showToast(errorMsg, "error");
-        }
-    } catch (err) {
-        const errorMsg = "Error al conectar con el servidor: " + (err.message || err);
-        showLoginAlert(errorMsg, "error");
-        showToast(errorMsg, "error");
-    }
-}
 
 async function handleResetSubmit(e) {
     e.preventDefault();
@@ -3514,7 +4409,9 @@ function toggleProfileDropdown(e) {
 function logoutUser() {
     localStorage.removeItem('currentUser');
     currentUser = null;
-    document.getElementById('profile-dropdown').style.display = 'none';
+    document.cookie = "access_token=; path=/; max-age=0; SameSite=Lax";
+    const profileDropdown = document.getElementById('profile-dropdown');
+    if (profileDropdown) profileDropdown.style.display = 'none';
     toggleLoginScreen(true);
     setLoginMode('login');
     onLoginRoleChange();
@@ -3761,7 +4658,7 @@ function openUploadMyReceipt(id, type) {
 
 function downloadMyCertificate() {
     if (!currentUser || !currentUser.unit_id) return;
-    window.open(`/api/units/${currentUser.unit_id}/no-debt-certificate`, '_blank');
+    window.open(getAuthUrl(`/api/units/${currentUser.unit_id}/no-debt-certificate`), '_blank');
 }
 
 async function openAdminCertificateModal(preselectedUnitId = null) {
@@ -3988,9 +4885,23 @@ function renderInitialDebtsTable() {
         }
         
         const amt = Number(c.amount) || 0;
+        const hasAbonos = c.abonos && Array.isArray(c.abonos) && c.abonos.length > 0;
+        const abonosBtn = hasAbonos ? `<button type="button" class="btn btn-secondary-sm" onclick="showAbonosHistory('${c.id}')" title="Ver Historial de Abonos" style="padding: 2px 6px; font-size: 11px; margin-top: 3px; display: inline-flex; align-items: center; gap: 3px; color: #0369a1; background: #e0f2fe; border: 1px solid #bae6fd; border-radius: 4px; cursor: pointer;"><i data-lucide="history" style="width:11px;height:11px;"></i> ${c.abonos.length} abono${c.abonos.length > 1 ? 's' : ''}</button>` : '';
+
+        let amtDisplay = `<strong>${currency}${amt.toFixed(2)}</strong>`;
+        if (c.status === 'Pagado') {
+            const totalPaid = c.paid_amount || c.initial_amount || amt;
+            amtDisplay = `<strong>${currency}${totalPaid.toFixed(2)}</strong><br/><small style="color:#10b981;font-size:11px;font-weight:600;">(Pagado)</small>`;
+        } else if (c.paid_amount && c.paid_amount > 0) {
+            amtDisplay = `<strong>Saldo: ${currency}${amt.toFixed(2)}</strong><br/><small style="color:#10b981;font-size:11px;">Abonado: ${currency}${c.paid_amount.toFixed(2)}</small>`;
+        }
+        if (hasAbonos) {
+            amtDisplay += `<br/>${abonosBtn}`;
+        }
+
         row.innerHTML = `
             <td><b>Depto ${c.unit}</b></td>
-            <td>${currency}${amt.toFixed(2)}</td>
+            <td>${amtDisplay}</td>
             <td>${c.description}</td>
             <td><span class="status-badge ${statusClass}">${statusText}</span></td>
             <td>
@@ -4011,12 +4922,89 @@ function editInitialDebt(id) {
     
     document.getElementById('edit-charge-id').value = c.id;
     document.getElementById('edit-charge-unit').value = `Depto ${c.unit}`;
-    document.getElementById('edit-charge-amount').value = c.amount;
+    const targetAmt = (c.initial_amount && c.initial_amount > 0) ? c.initial_amount : (c.amount + (c.paid_amount || 0));
+    document.getElementById('edit-charge-amount').value = targetAmt;
     document.getElementById('edit-charge-description').value = c.description;
     document.getElementById('edit-charge-reference').value = c.reference || '';
     
     openModal('modal-edit-charge');
 }
+
+async function showAbonosHistory(chargeId) {
+    if (!additionalChargesData || additionalChargesData.length === 0) {
+        try {
+            const res = await fetch('/api/additional-charges');
+            if (res.ok) {
+                additionalChargesData = await res.json();
+            }
+        } catch (e) {
+            console.error("Error fetching additional charges:", e);
+        }
+    }
+    
+    const cleanId = String(chargeId || '').trim();
+    let c = (additionalChargesData || []).find(x => String(x.id) === cleanId);
+    if (!c) {
+        c = (additionalChargesData || []).find(x => String(x.id).replace('AC-', '') === cleanId.replace('AC-', ''));
+    }
+    if (!c) {
+        c = (additionalChargesData || []).find(x => String(x.unit) === cleanId && x.abonos && x.abonos.length > 0);
+    }
+    if (!c) {
+        c = (additionalChargesData || []).find(x => String(x.unit) === cleanId);
+    }
+
+    if (!c) {
+        showToast("No se encontró el registro de la deuda.", "error");
+        return;
+    }
+    const currency = settingsData.currency || '$';
+    const abonos = c.abonos || [];
+    const headerBox = document.getElementById('abonos-history-header');
+    const tbody = document.getElementById('table-abonos-history-body');
+
+    const initAmt = Number(c.initial_amount || (c.amount + (c.paid_amount || 0))).toFixed(2);
+    const paidAmt = Number(c.paid_amount || 0).toFixed(2);
+    const remainingAmt = Number(c.amount || 0).toFixed(2);
+
+    if (headerBox) {
+        headerBox.innerHTML = `
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px;">
+                <div><small style="color: var(--text-muted); display: block; font-size: 11px;">Unidad / Propietario</small><strong style="font-size: 13px;">Depto ${c.unit}</strong><div style="font-size: 11px; color: var(--text-muted);">${c.owner || '-'}</div></div>
+                <div><small style="color: var(--text-muted); display: block; font-size: 11px;">Concepto</small><strong style="font-size: 13px;">${c.type}: ${c.description}</strong></div>
+                <div><small style="color: var(--text-muted); display: block; font-size: 11px;">Deuda Inicial</small><strong style="color: #94a3b8; font-size: 13px;">${currency}${initAmt}</strong></div>
+                <div><small style="color: var(--text-muted); display: block; font-size: 11px;">Total Abonado</small><strong style="color: #10b981; font-size: 13px;">${currency}${paidAmt}</strong></div>
+                <div><small style="color: var(--text-muted); display: block; font-size: 11px;">Saldo Pendiente</small><strong style="${Number(remainingAmt) > 0 ? 'color: #ef4444;' : 'color: #10b981;'}; font-size: 13px;">${currency}${remainingAmt}</strong></div>
+            </div>
+        `;
+    }
+
+    if (tbody) {
+        tbody.innerHTML = "";
+        if (abonos.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="5" class="text-center" style="color: var(--text-muted); padding: 14px;">No hay abonos registrados para esta deuda.</td></tr>`;
+        } else {
+            abonos.forEach((ab, idx) => {
+                const tr = document.createElement('tr');
+                const badgeClass = (ab.status || '').toLowerCase().includes('total') ? 'paid' : 'pending';
+                tr.innerHTML = `
+                    <td><strong>#${idx + 1}</strong></td>
+                    <td>${ab.date || '-'}</td>
+                    <td><code>${ab.reference || '-'}</code></td>
+                    <td><strong style="color: #10b981;">${currency}${Number(ab.amount || 0).toFixed(2)}</strong></td>
+                    <td><span class="status-badge ${badgeClass}">${ab.status || 'Abono Parcial'}</span></td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+    }
+
+    openModal('modal-abonos-history');
+    if (window.lucide && lucide.createIcons) {
+        lucide.createIcons();
+    }
+}
+window.showAbonosHistory = showAbonosHistory;
 
 async function deleteInitialDebt(id) {
     if (!confirm("¿Está seguro de que desea eliminar este cobro/deuda?")) return;
@@ -4064,6 +5052,10 @@ async function handleEditChargeSubmit(e) {
         if (res.ok) {
             if (data.reconciled) {
                 showToast(data.message || "Cargo conciliado automáticamente con el estado de cuenta.", "success");
+                closeModal('modal-edit-charge');
+                loadAllData();
+                promptSendReceiptAfterReconcile(id, 'charge', data.charge && data.charge.unit, data.receipt_url);
+                return;
             } else {
                 showToast(data.message || "Cargo actualizado correctamente.");
             }
@@ -4155,6 +5147,10 @@ async function handleEditAliquotSubmit(e) {
         if (res.ok) {
             if (data.reconciled) {
                 showToast(data.message || "Referencia guardada y alícuota conciliada automáticamente.", "success");
+                closeModal('modal-edit-aliquot');
+                loadAllData();
+                promptSendReceiptAfterReconcile(id, 'aliquot', data.aliquot && data.aliquot.unit, data.receipt_url);
+                return;
             } else {
                 showToast(data.message || "Alícuota actualizada correctamente.");
             }
@@ -4268,11 +5264,14 @@ function updateReportFilterControls() {
     const startDateGroup = document.getElementById('filter-group-start-date');
     const endDateGroup = document.getElementById('filter-group-end-date');
     const unitGroup = document.getElementById('filter-group-unit');
+    const residentGroup = document.getElementById('filter-group-resident');
     const dynamicGroup = document.getElementById('filter-group-dynamic');
     const dynamicLabel = document.getElementById('rep-filter-dynamic-label');
     const dynamicSelect = document.getElementById('rep-filter-dynamic');
     const titleEl = document.getElementById('report-table-title');
     const subtitleEl = document.getElementById('report-table-subtitle');
+
+    if (residentGroup) residentGroup.style.display = 'flex';
 
     if (currentReportSubtype === 'payments') {
         if (startDateGroup) startDateGroup.style.display = 'flex';
@@ -4331,7 +5330,12 @@ function getReportFilterParams() {
     const startDate = document.getElementById('rep-filter-start-date')?.value;
     const endDate = document.getElementById('rep-filter-end-date')?.value;
     const unit = document.getElementById('rep-filter-unit')?.value;
+    const residentVal = (document.getElementById('rep-filter-resident')?.value || '').trim();
     const dynamicVal = document.getElementById('rep-filter-dynamic')?.value;
+
+    if (residentVal) {
+        params.set('search', residentVal);
+    }
 
     if (currentReportSubtype === 'payments') {
         if (startDate) params.set('start_date', startDate);
@@ -4354,8 +5358,7 @@ async function loadReportPreview() {
     const recordsCount = document.getElementById('report-records-count');
     
     if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="padding: 35px; color: var(--text-muted);"><i data-lucide="loader-2" class="spin" style="width:24px;height:24px;display:inline-block;vertical-align:middle;margin-right:8px;"></i> Cargando vista previa del reporte...</td></tr>`;
-        lucide.createIcons();
+        tbody.innerHTML = getTableSkeletonHtml(8, 5);
     }
 
     try {
@@ -4520,7 +5523,10 @@ function renderReportTable(data, type) {
         }
 
         if (records.length === 0) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="padding: 30px; color: var(--text-muted);">No se encontraron pagos registrados con los filtros seleccionados.</td></tr>`;
+            if (tbody) {
+                tbody.innerHTML = getTableEmptyStateHtml(8, 'receipt', 'No se encontraron pagos registrados.', 'Intenta ajustar el rango de fechas o los filtros.');
+                lucide.createIcons();
+            }
             if (tfoot) tfoot.innerHTML = '';
             return;
         }
@@ -4598,11 +5604,13 @@ function renderReportTable(data, type) {
             thead.innerHTML = `
                 <tr>
                     <th>Depto</th>
-                    <th>Propietario / Residente</th>
-                    <th>Meses en Mora</th>
+                    <th>Propietario</th>
+                    <th>Inquilino</th>
+                    <th>Meses / Períodos Pendientes</th>
                     <th style="text-align: right;">Alícuotas</th>
-                    <th style="text-align: right;">Multas / Cargos</th>
-                    <th style="text-align: right;">Saldo Anterior</th>
+                    <th style="text-align: right;">Multas</th>
+                    <th style="text-align: right;">Cargos Extras</th>
+                    <th>Detalle Cargos Extras</th>
                     <th style="text-align: right;">Total Deuda</th>
                     <th style="text-align: center;">Nivel de Mora</th>
                 </tr>
@@ -4610,33 +5618,36 @@ function renderReportTable(data, type) {
         }
 
         if (records.length === 0) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="padding: 30px; color: var(--text-muted);">No hay registros de cartera vencida con los filtros seleccionados.</td></tr>`;
+            if (tbody) {
+                tbody.innerHTML = getTableEmptyStateHtml(10, 'check-circle-2', '¡Sin cartera vencida!', 'Todos los departamentos se encuentran al día en sus obligaciones.');
+                lucide.createIcons();
+            }
             if (tfoot) tfoot.innerHTML = '';
             return;
         }
 
         let totAlicuotas = 0;
         let totMultas = 0;
-        let totInicial = 0;
+        let totExtras = 0;
         let totDeuda = 0;
         let html = '';
 
         records.forEach(r => {
-            const alic = parseFloat(r.unpaid_aliquots_amount || 0);
-            const multas = parseFloat((r.late_fees_amount || 0) + (r.additional_charges_amount || 0));
-            const ini = parseFloat(r.initial_debt || 0);
-            const total = parseFloat(r.total_debt || 0);
+            const alic = parseFloat(r.aliquots_debt || 0);
+            const multas = parseFloat(r.late_fees || 0);
+            const extras = parseFloat(r.charges_debt || 0);
+            const total = parseFloat(r.total_debt || (alic + multas + extras));
 
             totAlicuotas += alic;
             totMultas += multas;
-            totInicial += ini;
+            totExtras += extras;
             totDeuda += total;
 
             let morosityBadge = '';
-            const months = r.unpaid_months_count || 0;
-            if (total <= 0) {
+            const months = r.unpaid_aliquots_count || 0;
+            if (total <= 0.01) {
                 morosityBadge = '<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #34d399;">Al Día</span>';
-            } else if (months <= 1) {
+            } else if (months <= 1 && extras === 0) {
                 morosityBadge = '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24;">Mora Leve (1 mes)</span>';
             } else if (months <= 3) {
                 morosityBadge = `<span class="badge" style="background: rgba(239, 68, 68, 0.2); color: #f87171;">Mora Media (${months} meses)</span>`;
@@ -4644,15 +5655,24 @@ function renderReportTable(data, type) {
                 morosityBadge = `<span class="badge" style="background: rgba(239, 68, 68, 0.4); color: #fca5a5;">Mora Crítica (${months} meses)</span>`;
             }
 
+            let chargesDetailHtml = '<span class="text-muted">-</span>';
+            if (r.unpaid_charges && r.unpaid_charges.length > 0) {
+                chargesDetailHtml = r.unpaid_charges.map(ch => `<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); display: inline-block; margin: 2px 0; font-size: 0.74rem;">${ch}</span>`).join('<br/>');
+            } else if (r.charges_str && r.charges_str !== '-') {
+                chargesDetailHtml = `<span style="color: #fbbf24; font-size: 0.8rem;">${r.charges_str}</span>`;
+            }
+
             html += `
                 <tr class="report-row">
                     <td><strong>Depto ${r.unit}</strong></td>
-                    <td>${r.owner || '-'}</td>
-                    <td>${months > 0 ? months + ' mes(es) [' + (r.unpaid_months_list || []).join(', ') + ']' : 'Ninguno'}</td>
+                    <td><b>${r.owner || '-'}</b></td>
+                    <td>${r.tenant ? '<span style="color: #94a3b8;">' + r.tenant + '</span>' : '<span style="color: #64748b;">-</span>'}</td>
+                    <td style="max-width: 220px; font-size: 0.8rem;">${r.periods_str || '-'}</td>
                     <td style="text-align: right;">$${alic.toFixed(2)}</td>
                     <td style="text-align: right;">$${multas.toFixed(2)}</td>
-                    <td style="text-align: right;">$${ini.toFixed(2)}</td>
-                    <td style="text-align: right; font-weight: 700; color: ${total > 0 ? '#fb7185' : '#34d399'};">$${total.toFixed(2)}</td>
+                    <td style="text-align: right;">$${extras.toFixed(2)}</td>
+                    <td style="max-width: 260px;">${chargesDetailHtml}</td>
+                    <td style="text-align: right; font-weight: 700; color: ${total > 0.01 ? '#fb7185' : '#34d399'};">$${total.toFixed(2)}</td>
                     <td style="text-align: center;">${morosityBadge}</td>
                 </tr>
             `;
@@ -4662,10 +5682,11 @@ function renderReportTable(data, type) {
         if (tfoot) {
             tfoot.innerHTML = `
                 <tr class="report-table-footer-totals">
-                    <td colspan="3" style="text-align: right; font-weight: 700; text-transform: uppercase;">Totales Generales:</td>
+                    <td colspan="4" style="text-align: right; font-weight: 700; text-transform: uppercase;">Totales Generales:</td>
                     <td style="text-align: right; font-weight: 700;">$${totAlicuotas.toFixed(2)}</td>
                     <td style="text-align: right; font-weight: 700;">$${totMultas.toFixed(2)}</td>
-                    <td style="text-align: right; font-weight: 700;">$${totInicial.toFixed(2)}</td>
+                    <td style="text-align: right; font-weight: 700;">$${totExtras.toFixed(2)}</td>
+                    <td></td>
                     <td style="text-align: right; font-weight: 700; font-size: 1.05rem; color: #fb7185;">$${totDeuda.toFixed(2)}</td>
                     <td></td>
                 </tr>
@@ -4688,7 +5709,10 @@ function renderReportTable(data, type) {
         }
 
         if (records.length === 0) {
-            if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="padding: 30px; color: var(--text-muted);">¡Excelente! No hay comprobantes ni movimientos bancarios pendientes de conciliación.</td></tr>`;
+            if (tbody) {
+                tbody.innerHTML = getTableEmptyStateHtml(8, 'check-circle-2', '¡Conciliación bancaria al día!', 'No hay comprobantes ni movimientos bancarios pendientes de conciliación.');
+                lucide.createIcons();
+            }
             if (tfoot) tfoot.innerHTML = '';
             return;
         }
@@ -4763,4 +5787,1229 @@ function exportCurrentReportExcel() {
     showToast("Generando reporte Excel (.xlsx)...", "success");
     window.location.href = getAuthUrl(`/api/reports/export/excel?${params.toString()}`);
 }
+
+// ==========================================
+// EDIFICIOS Y TORRES (BUILDINGS) LOGIC
+// ==========================================
+
+async function fetchBuildings() {
+    try {
+        const res = await fetch('/api/buildings');
+        if (res.ok) {
+            buildingsData = await res.json();
+            renderBuildingsTable();
+            populateBuildingFilterDropdowns();
+        }
+    } catch (e) {
+        console.error("Error al obtener edificios:", e);
+    }
+}
+
+function getBuildingName(bId) {
+    if (!bId) return 'Torre Principal';
+    const b = (buildingsData || []).find(x => x.id === bId);
+    return b ? b.name : bId;
+}
+
+function onGlobalBuildingChange(val) {
+    selectedBuildingFilter = val;
+    renderUnitsTable();
+    renderAliquotsTable();
+    renderDebtorsTable();
+}
+
+function populateBuildingFilterDropdowns() {
+    // 1. Global building filter in top nav
+    const globalFilter = document.getElementById('global-building-filter');
+    if (globalFilter) {
+        const cur = globalFilter.value || selectedBuildingFilter;
+        let html = '<option value="">🏢 Todas las Torres / Edificios</option>';
+        (buildingsData || []).forEach(b => {
+            html += `<option value="${b.id}" ${cur === b.id ? 'selected' : ''}>🏢 ${b.name} (${b.id})</option>`;
+        });
+        globalFilter.innerHTML = html;
+        globalFilter.value = cur;
+    }
+
+    // 2. Unit modal building selector
+    const unitBuilding = document.getElementById('unit-building-id');
+    if (unitBuilding) {
+        const cur = unitBuilding.value;
+        let html = '';
+        (buildingsData || []).forEach(b => {
+            html += `<option value="${b.id}">🏢 ${b.name}</option>`;
+        });
+        unitBuilding.innerHTML = html;
+        if (cur) unitBuilding.value = cur;
+    }
+
+    // 3. Bulk modal building selector
+    const bulkBuilding = document.getElementById('bulk-building-id');
+    if (bulkBuilding) {
+        let html = '';
+        (buildingsData || []).forEach(b => {
+            html += `<option value="${b.id}">🏢 ${b.name} (${b.id})</option>`;
+        });
+        bulkBuilding.innerHTML = html;
+    }
+
+    // 4. Common area modal building selector
+    const areaBuilding = document.getElementById('area-building-id');
+    if (areaBuilding) {
+        let html = '<option value="">🏢 Todo el Condominio (Común)</option>';
+        (buildingsData || []).forEach(b => {
+            html += `<option value="${b.id}">🏢 ${b.name}</option>`;
+        });
+        areaBuilding.innerHTML = html;
+    }
+
+    // 5. Reservation area filter & reservation modal area selector
+    const resAreaFilter = document.getElementById('filter-reservation-area');
+    if (resAreaFilter) {
+        const cur = resAreaFilter.value;
+        let html = '<option value="">Todas las Áreas</option>';
+        (commonAreasData || []).forEach(a => {
+            html += `<option value="${a.id}" ${cur === a.id ? 'selected' : ''}>${a.name}</option>`;
+        });
+        resAreaFilter.innerHTML = html;
+    }
+
+    const resAreaSelect = document.getElementById('res-area-id');
+    if (resAreaSelect) {
+        const cur = resAreaSelect.value;
+        let html = '<option value="">Seleccionar espacio...</option>';
+        (commonAreasData || []).filter(a => a.is_active).forEach(a => {
+            const feeTxt = a.rental_fee > 0 ? ` ($${parseFloat(a.rental_fee).toFixed(2)})` : ' (Gratuito)';
+            html += `<option value="${a.id}">${a.name}${feeTxt}</option>`;
+        });
+        resAreaSelect.innerHTML = html;
+        if (cur) resAreaSelect.value = cur;
+    }
+}
+
+function renderBuildingsTable() {
+    const table = document.getElementById('table-buildings');
+    if (!table) return;
+    const tbody = table.querySelector('tbody');
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    const currency = settingsData.currency || '$';
+
+    if (!buildingsData || buildingsData.length === 0) {
+        tbody.innerHTML = getTableEmptyStateHtml(8, 'building', 'No hay edificios registrados.', 'Crea un edificio o torre para comenzar a organizar el condominio.');
+        lucide.createIcons();
+        return;
+    }
+
+    buildingsData.forEach(b => {
+        const row = document.createElement('tr');
+        const debt = parseFloat(b.total_debt || 0);
+        const debtColor = debt > 0 ? '#ef4444' : '#10b981';
+        
+        row.innerHTML = `
+            <td><code>${b.id}</code></td>
+            <td>
+                <strong>${b.name}</strong>
+                ${b.bank_account ? `<div style="font-size:0.75rem; color:var(--text-muted);"><i data-lucide="credit-card" style="width:11px;height:11px;display:inline-block;vertical-align:middle;"></i> ${b.bank_account}</div>` : ''}
+            </td>
+            <td><span style="font-size:0.85rem; color:var(--text-muted);">${b.address || 'Principal'}</span></td>
+            <td><span class="badge" style="background: rgba(255,255,255,0.06); color: var(--text-main);">${b.floors || 1} pisos</span></td>
+            <td><strong>${currency}${parseFloat(b.default_aliquot || 0).toFixed(2)}</strong></td>
+            <td><span class="badge" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc; font-weight:600;"><i data-lucide="home" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:3px;"></i> ${b.units_count || 0} deptos</span></td>
+            <td style="color: ${debtColor}; font-weight: 600;">${currency}${debt.toFixed(2)}</td>
+            <td>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                    <button class="btn btn-secondary-sm" onclick="openBulkUnitsForBuilding('${b.id}')" title="Generar departamentos por pisos" style="display:flex; align-items:center; gap:4px; padding:5px 9px; border-color: rgba(168, 85, 247, 0.4); color: #d8b4fe;">
+                        <i data-lucide="layers" style="width:12px;height:12px;"></i> Deptos
+                    </button>
+                    <button class="btn btn-secondary-sm" onclick="openEditBuildingModal('${b.id}')" title="Editar edificio" style="display:flex; align-items:center; gap:4px; padding:5px 9px;">
+                        <i data-lucide="edit-3" style="width:12px;height:12px;"></i> Editar
+                    </button>
+                    <button class="btn btn-secondary-sm" onclick="deleteBuilding('${b.id}')" title="Eliminar edificio" style="display:flex; align-items:center; gap:4px; padding:5px 9px; background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color:#fca5a5;">
+                        <i data-lucide="trash-2" style="width:12px;height:12px;"></i>
+                    </button>
+                </div>
+            </td>
+        `;
+        tbody.appendChild(row);
+    });
+    lucide.createIcons();
+}
+
+function openEditBuildingModal(id) {
+    const b = (buildingsData || []).find(x => x.id === id);
+    if (!b) return;
+
+    editingBuildingId = id;
+    const idInput = document.getElementById('building-id');
+    if (idInput) {
+        idInput.value = b.id;
+        idInput.readOnly = true;
+    }
+    const nameInput = document.getElementById('building-name');
+    if (nameInput) nameInput.value = b.name;
+    const floorsInput = document.getElementById('building-floors');
+    if (floorsInput) floorsInput.value = b.floors || 1;
+    const aliquotInput = document.getElementById('building-default-aliquot');
+    if (aliquotInput) aliquotInput.value = b.default_aliquot || 0;
+    const addrInput = document.getElementById('building-address');
+    if (addrInput) addrInput.value = b.address || '';
+    const bankInput = document.getElementById('building-bank-account');
+    if (bankInput) bankInput.value = b.bank_account || '';
+    const notesInput = document.getElementById('building-notes');
+    if (notesInput) notesInput.value = b.notes || '';
+
+    const title = document.getElementById('modal-building-title');
+    if (title) title.innerHTML = `<i data-lucide="edit"></i> Editar Edificio / Torre`;
+    const btn = document.getElementById('btn-submit-building');
+    if (btn) btn.innerText = 'Actualizar Edificio';
+    lucide.createIcons();
+
+    openModal('modal-add-building');
+}
+
+function resetBuildingModal() {
+    editingBuildingId = null;
+    const form = document.getElementById('form-add-building');
+    if (form) form.reset();
+    const idInput = document.getElementById('building-id');
+    if (idInput) idInput.readOnly = false;
+    const title = document.getElementById('modal-building-title');
+    if (title) title.innerHTML = `<i data-lucide="building"></i> Registrar Nuevo Edificio / Torre`;
+    const btn = document.getElementById('btn-submit-building');
+    if (btn) btn.innerText = 'Guardar Edificio';
+    lucide.createIcons();
+}
+
+async function handleBuildingSubmit(e) {
+    e.preventDefault();
+    const id = (document.getElementById('building-id')?.value || '').trim();
+    const name = (document.getElementById('building-name')?.value || '').trim();
+    const floors = parseInt(document.getElementById('building-floors')?.value || '1', 10);
+    const default_aliquot = parseFloat(document.getElementById('building-default-aliquot')?.value || '0');
+    const address = document.getElementById('building-address')?.value || '';
+    const bank_account = document.getElementById('building-bank-account')?.value || '';
+    const notes = document.getElementById('building-notes')?.value || '';
+
+    if (!id || !name) {
+        showToast("Por favor complete el ID y el nombre del edificio.", "error");
+        return;
+    }
+
+    try {
+        let res;
+        if (editingBuildingId) {
+            res = await fetch(`/api/buildings/${editingBuildingId}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, floors, default_aliquot, address, bank_account, notes })
+            });
+        } else {
+            res = await fetch('/api/buildings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id, name, floors, default_aliquot, address, bank_account, notes })
+            });
+        }
+
+        if (res.ok) {
+            showToast(editingBuildingId ? "Edificio actualizado con éxito." : "Edificio creado exitosamente.", "success");
+            closeModal('modal-add-building');
+            resetBuildingModal();
+            await fetchBuildings();
+            populateBuildingFilterDropdowns();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al guardar el edificio.", "error");
+        }
+    } catch (err) {
+        showToast("Error de conexión al procesar el edificio.", "error");
+    }
+}
+
+async function deleteBuilding(id) {
+    if (!confirm(`¿Estás seguro de que deseas eliminar el edificio "${id}"? Solo se puede eliminar si no tiene departamentos asociados.`)) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/buildings/${id}`, {
+            method: 'DELETE'
+        });
+
+        if (res.ok) {
+            showToast(`Edificio ${id} eliminado con éxito.`, "success");
+            await fetchBuildings();
+            populateBuildingFilterDropdowns();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "No se pudo eliminar el edificio.", "error");
+        }
+    } catch (e) {
+        showToast("Error de red al intentar eliminar el edificio.", "error");
+    }
+}
+
+function openBulkUnitsForBuilding(bId) {
+    const sel = document.getElementById('bulk-building-id');
+    if (sel && bId) {
+        sel.value = bId;
+    }
+    openModal('modal-bulk-units');
+}
+
+async function handleBulkUnitsSubmit(e) {
+    e.preventDefault();
+    const building_id = document.getElementById('bulk-building-id')?.value;
+    const floors = parseInt(document.getElementById('bulk-floors')?.value || '5', 10);
+    const units_per_floor = parseInt(document.getElementById('bulk-units-per-floor')?.value || '4', 10);
+    const start_floor = parseInt(document.getElementById('bulk-start-floor')?.value || '1', 10);
+    const prefix = document.getElementById('bulk-prefix')?.value || '';
+    const aliquotRaw = document.getElementById('bulk-aliquot-base')?.value;
+    const default_aliquot = (aliquotRaw !== '' && aliquotRaw !== undefined && aliquotRaw !== null) ? parseFloat(aliquotRaw) : null;
+
+    if (!building_id) {
+        showToast("Selecciona un edificio de destino.", "error");
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/buildings/${building_id}/bulk-units`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ floors, units_per_floor, start_floor, prefix, default_aliquot })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            showToast(data.message || `Generación completada: ${data.created_count} departamentos creados.`, "success");
+            closeModal('modal-bulk-units');
+            document.getElementById('form-bulk-units')?.reset();
+            await fetchBuildings();
+            await fetchUnits();
+            populateUnitDropdowns();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error en la generación masiva.", "error");
+        }
+    } catch (err) {
+        showToast("Error de red en la generación de unidades.", "error");
+    }
+}
+
+// ==========================================
+// ÁREAS COMUNALES (COMMON AREAS) LOGIC
+// ==========================================
+
+async function fetchCommonAreas() {
+    try {
+        const res = await fetch('/api/common-areas');
+        if (res.ok) {
+            commonAreasData = await res.json();
+            renderCommonAreasGrid();
+            populateBuildingFilterDropdowns();
+        }
+    } catch (e) {
+        console.error("Error al obtener áreas comunales:", e);
+    }
+}
+
+function renderCommonAreasGrid() {
+    const grid = document.getElementById('common-areas-grid');
+    if (!grid) return;
+    grid.innerHTML = "";
+    const currency = settingsData.currency || '$';
+
+    if (!commonAreasData || commonAreasData.length === 0) {
+        grid.innerHTML = `<div style="grid-column: 1 / -1; padding: 40px 20px; text-align: center; color: var(--text-muted); background: rgba(255,255,255,0.02); border-radius: 12px; border: 1px dashed var(--border-glass);">
+            <i data-lucide="calendar-off" style="width:36px;height:36px;color:var(--text-muted);margin-bottom:8px;"></i>
+            <div style="font-weight:600;font-size:1.05rem;color:var(--text-main);">No hay áreas comunales registradas</div>
+            <div style="font-size:0.85rem;margin-top:4px;">Crea áreas como Salón Comunal, BBQ, Canchas o Piscina para que los residentes puedan reservarlas.</div>
+        </div>`;
+        lucide.createIcons();
+        return;
+    }
+
+    const isAdmin = currentUser && (currentUser.role === 'admin' || currentUser.role === 'superadmin' || !currentUser.role);
+
+    commonAreasData.forEach(a => {
+        const fee = parseFloat(a.rental_fee || 0);
+        const deposit = parseFloat(a.deposit || 0);
+        const bName = a.building_id ? getBuildingName(a.building_id) : 'Todo el Condominio';
+
+        const card = document.createElement('div');
+        card.className = 'glass-card';
+        card.style.padding = '18px';
+        card.style.display = 'flex';
+        card.style.flexDirection = 'column';
+        card.style.justifyContent = 'space-between';
+        card.style.gap = '14px';
+
+        card.innerHTML = `
+            <div>
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom: 8px;">
+                    <div>
+                        <span class="badge" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc; font-size: 0.72rem; margin-bottom: 6px; display:inline-block;">
+                            <i data-lucide="building" style="width:11px;height:11px;display:inline-block;vertical-align:middle;"></i> ${bName}
+                        </span>
+                        <h4 style="margin: 0; font-size: 1.15rem; font-weight: 700; color: white;">${a.name}</h4>
+                    </div>
+                    <span class="badge" style="background: ${a.is_active ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)'}; color: ${a.is_active ? '#34d399' : '#f87171'};">
+                        ${a.is_active ? 'Disponible' : 'Inactivo'}
+                    </span>
+                </div>
+                
+                <p style="font-size: 0.85rem; color: var(--text-muted); margin: 0 0 12px 0; line-height: 1.4;">
+                    ${a.description || 'Espacio común acondicionado para eventos y recreación de la comunidad.'}
+                </p>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 0.82rem; margin-bottom: 12px; background: rgba(0,0,0,0.2); padding: 10px; border-radius: 8px; border: 1px solid var(--border-glass);">
+                    <div>
+                        <span style="color: var(--text-muted); display:block; font-size: 0.75rem;">Capacidad / Aforo</span>
+                        <strong><i data-lucide="users" style="width:12px;height:12px;display:inline-block;vertical-align:middle;"></i> Máx. ${a.capacity || 0} pers.</strong>
+                    </div>
+                    <div>
+                        <span style="color: var(--text-muted); display:block; font-size: 0.75rem;">Horario Disponible</span>
+                        <strong><i data-lucide="clock" style="width:12px;height:12px;display:inline-block;vertical-align:middle;"></i> ${a.opening_time || '08:00'} - ${a.closing_time || '22:00'}</strong>
+                    </div>
+                    <div>
+                        <span style="color: var(--text-muted); display:block; font-size: 0.75rem;">Tarifa de Uso</span>
+                        <strong class="${fee > 0 ? 'text-green' : ''}">${fee > 0 ? currency + fee.toFixed(2) : 'Gratuito'}</strong>
+                    </div>
+                    <div>
+                        <span style="color: var(--text-muted); display:block; font-size: 0.75rem;">Garantía / Depósito</span>
+                        <strong>${deposit > 0 ? currency + deposit.toFixed(2) : 'Sin garantía'}</strong>
+                    </div>
+                </div>
+
+                <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                    ${!a.allow_debtors ? `<span class="badge" style="background: rgba(239, 68, 68, 0.12); color: #fca5a5; font-size: 0.72rem;"><i data-lucide="shield-alert" style="width:11px;height:11px;display:inline-block;vertical-align:middle;"></i> Bloqueo deudor</span>` : `<span class="badge" style="background: rgba(16, 185, 129, 0.12); color: #6ee7b7; font-size: 0.72rem;">Sin bloqueo de mora</span>`}
+                    ${a.requires_approval ? `<span class="badge" style="background: rgba(245, 158, 11, 0.12); color: #fde68a; font-size: 0.72rem;"><i data-lucide="check-square" style="width:11px;height:11px;display:inline-block;vertical-align:middle;"></i> Req. Aprobación</span>` : ''}
+                </div>
+            </div>
+
+            <div style="display: flex; gap: 8px; align-items: center; justify-content: space-between; border-top: 1px solid var(--border-glass); padding-top: 12px;">
+                <button class="btn btn-secondary-sm" onclick="showCommonAreaRules('${a.id}')" title="Ver reglamento de uso" style="display:flex; align-items:center; gap:4px;">
+                    <i data-lucide="book-open" style="width:12px;height:12px;"></i> Normas
+                </button>
+                <div style="display:flex; gap:6px;">
+                    ${isAdmin ? `
+                        <button class="btn btn-secondary-sm" onclick="openEditCommonAreaModal('${a.id}')" title="Editar área" style="padding: 6px 8px;">
+                            <i data-lucide="edit-3" style="width:12px;height:12px;"></i>
+                        </button>
+                        <button class="btn btn-secondary-sm" onclick="deleteCommonArea('${a.id}')" title="Eliminar área" style="padding: 6px 8px; color: #fca5a5;">
+                            <i data-lucide="trash-2" style="width:12px;height:12px;"></i>
+                        </button>
+                    ` : ''}
+                    <button class="btn btn-primary" onclick="openReservationModal('${a.id}')" style="padding: 6px 12px; font-size: 0.85rem; display:flex; align-items:center; gap:5px;">
+                        <i data-lucide="calendar-plus" style="width:13px;height:13px;"></i> Reservar
+                    </button>
+                </div>
+            </div>
+        `;
+        grid.appendChild(card);
+    });
+    lucide.createIcons();
+}
+
+function showCommonAreaRules(areaId) {
+    const area = (commonAreasData || []).find(x => x.id === areaId);
+    if (!area) return;
+
+    const title = document.getElementById('rules-modal-title');
+    if (title) title.innerText = `Normas de Uso: ${area.name}`;
+    const desc = document.getElementById('rules-modal-desc');
+    if (desc) desc.innerText = area.description || 'Reglamento para el cuidado de instalaciones y convivencia armónica.';
+    const content = document.getElementById('rules-modal-content');
+    if (content) {
+        content.innerText = area.rules || '1. Se debe entregar el espacio limpio y con la basura recogida.\n2. No exceder el aforo máximo permitido.\n3. Respetar los horarios de silencio y no usar equipos de sonido a volumen excesivo.\n4. El residente que reserva se hace responsable de cualquier daño o desperfecto ocasionado.';
+    }
+    openModal('modal-rules-common-area');
+}
+
+function openEditCommonAreaModal(id) {
+    const a = (commonAreasData || []).find(x => x.id === id);
+    if (!a) return;
+
+    editingCommonAreaId = id;
+    const idInput = document.getElementById('area-id');
+    if (idInput) {
+        idInput.value = a.id;
+        idInput.readOnly = true;
+    }
+    const bSelect = document.getElementById('area-building-id');
+    if (bSelect) bSelect.value = a.building_id || '';
+    const nameInput = document.getElementById('area-name');
+    if (nameInput) nameInput.value = a.name;
+    const descInput = document.getElementById('area-description');
+    if (descInput) descInput.value = a.description || '';
+    const capInput = document.getElementById('area-capacity');
+    if (capInput) capInput.value = a.capacity || 30;
+    const feeInput = document.getElementById('area-rental-fee');
+    if (feeInput) feeInput.value = a.rental_fee || 0;
+    const depInput = document.getElementById('area-deposit');
+    if (depInput) depInput.value = a.deposit || 0;
+    const opInput = document.getElementById('area-opening');
+    if (opInput) opInput.value = a.opening_time || '08:00';
+    const clInput = document.getElementById('area-closing');
+    if (clInput) clInput.value = a.closing_time || '22:00';
+    const appCheck = document.getElementById('area-requires-approval');
+    if (appCheck) appCheck.checked = !!a.requires_approval;
+    const debtCheck = document.getElementById('area-allow-debtors');
+    if (debtCheck) debtCheck.checked = !!a.allow_debtors;
+    const rulesInput = document.getElementById('area-rules');
+    if (rulesInput) rulesInput.value = a.rules || '';
+
+    const title = document.getElementById('modal-common-area-title');
+    if (title) title.innerHTML = `<i data-lucide="edit"></i> Editar Área Comunal`;
+    lucide.createIcons();
+
+    openModal('modal-add-common-area');
+}
+
+function resetCommonAreaModal() {
+    editingCommonAreaId = null;
+    const form = document.getElementById('form-add-common-area');
+    if (form) form.reset();
+    const idInput = document.getElementById('area-id');
+    if (idInput) idInput.readOnly = false;
+    const title = document.getElementById('modal-common-area-title');
+    if (title) title.innerHTML = `<i data-lucide="calendar-days"></i> Configurar Área Comunal`;
+    lucide.createIcons();
+}
+
+async function handleCommonAreaSubmit(e) {
+    e.preventDefault();
+    const id = (document.getElementById('area-id')?.value || '').trim();
+    const building_id = document.getElementById('area-building-id')?.value || null;
+    const name = (document.getElementById('area-name')?.value || '').trim();
+    const description = document.getElementById('area-description')?.value || '';
+    const capacity = parseInt(document.getElementById('area-capacity')?.value || '30', 10);
+    const rental_fee = parseFloat(document.getElementById('area-rental-fee')?.value || '0');
+    const deposit = parseFloat(document.getElementById('area-deposit')?.value || '0');
+    const opening_time = document.getElementById('area-opening')?.value || '08:00';
+    const closing_time = document.getElementById('area-closing')?.value || '22:00';
+    const requires_approval = document.getElementById('area-requires-approval')?.checked ?? true;
+    const allow_debtors = document.getElementById('area-allow-debtors')?.checked ?? false;
+    const rules = document.getElementById('area-rules')?.value || '';
+
+    if (!id || !name) {
+        showToast("Complete el código y nombre del área comunal.", "error");
+        return;
+    }
+
+    try {
+        let res;
+        if (editingCommonAreaId) {
+            res = await fetch(`/api/common-areas/${editingCommonAreaId}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    building_id, name, description, capacity,
+                    rental_fee, deposit, opening_time, closing_time,
+                    requires_approval, allow_debtors, rules, is_active: true
+                })
+            });
+        } else {
+            res = await fetch('/api/common-areas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id, building_id, name, description, capacity,
+                    rental_fee, deposit, opening_time, closing_time,
+                    requires_approval, allow_debtors, rules, is_active: true
+                })
+            });
+        }
+
+        if (res.ok) {
+            showToast(editingCommonAreaId ? "Área comunal actualizada exitosamente." : "Área comunal creada exitosamente.", "success");
+            closeModal('modal-add-common-area');
+            resetCommonAreaModal();
+            await fetchCommonAreas();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al procesar el área comunal.", "error");
+        }
+    } catch (err) {
+        showToast("Error de comunicación al procesar el área.", "error");
+    }
+}
+
+async function deleteCommonArea(id) {
+    if (!confirm(`¿Estás seguro de que deseas eliminar el área comunal "${id}"? Solo se puede eliminar si no tiene reservas activas.`)) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/common-areas/${id}`, {
+            method: 'DELETE'
+        });
+
+        if (res.ok) {
+            showToast(`Área comunal ${id} eliminada.`, "success");
+            await fetchCommonAreas();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "No se pudo eliminar el área comunal.", "error");
+        }
+    } catch (e) {
+        showToast("Error de conexión al eliminar el área.", "error");
+    }
+}
+
+// ==========================================
+// RESERVAS DE ÁREAS COMUNALES LOGIC
+// ==========================================
+
+async function fetchReservations() {
+    try {
+        const res = await fetch('/api/common-areas/reservations/list');
+        if (res.ok) {
+            reservationsData = await res.json();
+            renderReservationsTable();
+        }
+    } catch (e) {
+        console.error("Error al obtener reservas:", e);
+    }
+}
+
+function renderReservationsTable() {
+    const table = document.getElementById('table-reservations');
+    if (!table) return;
+    const tbody = table.querySelector('tbody');
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    const currency = settingsData.currency || '$';
+
+    const areaFilter = document.getElementById('filter-reservation-area')?.value || '';
+    const statusFilter = document.getElementById('filter-reservation-status')?.value || '';
+
+    let filtered = reservationsData || [];
+    if (areaFilter) {
+        filtered = filtered.filter(r => r.common_area_id === areaFilter);
+    }
+    if (statusFilter) {
+        filtered = filtered.filter(r => r.status === statusFilter);
+    }
+
+    if (filtered.length === 0) {
+        tbody.innerHTML = getTableEmptyStateHtml(8, 'calendar-check-2', 'No se encontraron reservas.', 'Las solicitudes de reserva de áreas comunales aparecerán en este registro.');
+        lucide.createIcons();
+        return;
+    }
+
+    const isAdmin = currentUser && (currentUser.role === 'admin' || currentUser.role === 'superadmin' || !currentUser.role);
+    const isResident = currentUser && (currentUser.role === 'owner' || currentUser.role === 'tenant');
+    const userUnit = currentUser?.unit || '';
+
+    filtered.forEach(r => {
+        const row = document.createElement('tr');
+        
+        let statusBadge = '';
+        if (r.status === 'Aprobada') {
+            statusBadge = '<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #34d399;"><i data-lucide="check-circle" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:3px;"></i> Confirmada</span>';
+        } else if (r.status === 'Pendiente') {
+            statusBadge = '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24;"><i data-lucide="clock" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:3px;"></i> Pendiente</span>';
+        } else if (r.status === 'Rechazada') {
+            statusBadge = '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171;"><i data-lucide="x-circle" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:3px;"></i> Rechazada</span>';
+        } else if (r.status === 'Cancelada') {
+            statusBadge = '<span class="badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;"><i data-lucide="slash" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:3px;"></i> Cancelada</span>';
+        } else {
+            statusBadge = `<span class="badge" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc;">${r.status}</span>`;
+        }
+
+        const fee = parseFloat(r.rental_fee_charged || 0);
+        const dep = parseFloat(r.deposit_charged || 0);
+        const feeStr = fee > 0 ? `${currency}${fee.toFixed(2)}` : 'Gratis';
+        const depStr = dep > 0 ? ` (Garantía: ${currency}${dep.toFixed(2)})` : '';
+
+        // Determine actions
+        let actionsHtml = '';
+        if (isAdmin) {
+            if (r.status === 'Pendiente') {
+                actionsHtml += `
+                    <button class="btn btn-secondary-sm" onclick="updateReservationStatus('${r.id}', 'Aprobada')" title="Aprobar reserva" style="display:flex; align-items:center; gap:3px; padding:5px 8px; color:#34d399; border-color: rgba(16, 185, 129, 0.4);">
+                        <i data-lucide="check" style="width:12px;height:12px;"></i> Aprobar
+                    </button>
+                    <button class="btn btn-secondary-sm" onclick="updateReservationStatus('${r.id}', 'Rechazada')" title="Rechazar reserva" style="display:flex; align-items:center; gap:3px; padding:5px 8px; color:#f87171; border-color: rgba(239, 68, 68, 0.4);">
+                        <i data-lucide="x" style="width:12px;height:12px;"></i> Rechazar
+                    </button>
+                `;
+            } else if (r.status === 'Aprobada') {
+                actionsHtml += `
+                    <button class="btn btn-secondary-sm" onclick="cancelReservation('${r.id}')" title="Cancelar reserva" style="display:flex; align-items:center; gap:3px; padding:5px 8px; color:#94a3b8;">
+                        <i data-lucide="slash" style="width:12px;height:12px;"></i> Cancelar
+                    </button>
+                `;
+            }
+        } else if (isResident && String(r.unit_id) === String(userUnit) && (r.status === 'Pendiente' || r.status === 'Aprobada')) {
+            actionsHtml += `
+                <button class="btn btn-secondary-sm" onclick="cancelReservation('${r.id}')" title="Cancelar mi solicitud" style="display:flex; align-items:center; gap:3px; padding:5px 8px; color:#f87171;">
+                    <i data-lucide="trash-2" style="width:12px;height:12px;"></i> Cancelar
+                </button>
+            `;
+        }
+
+        if (!actionsHtml) {
+            actionsHtml = '<span style="font-size:0.8rem; color:var(--text-muted);">-</span>';
+        }
+
+        row.innerHTML = `
+            <td>
+                <strong>${r.area_name || r.common_area_id}</strong>
+                <div style="font-size:0.75rem; color:var(--text-muted);">Ref: ${r.id}</div>
+            </td>
+            <td>
+                <div><b>Depto ${r.unit_id}</b></div>
+                <div style="font-size:0.75rem; color:var(--text-muted);">${r.resident_name || ''}</div>
+            </td>
+            <td><code>${r.date}</code></td>
+            <td><strong>${r.start_time} - ${r.end_time}</strong></td>
+            <td>
+                <div>${r.event_type || 'Reunión'}</div>
+                <div style="font-size:0.75rem; color:var(--text-muted);">${r.guest_count || 1} personas</div>
+            </td>
+            <td>
+                <div><strong>${feeStr}</strong></div>
+                <div style="font-size:0.75rem; color:var(--text-muted);">${depStr}</div>
+            </td>
+            <td>${statusBadge}</td>
+            <td>
+                <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                    ${actionsHtml}
+                </div>
+            </td>
+        `;
+        tbody.appendChild(row);
+    });
+    lucide.createIcons();
+}
+
+function openReservationModal(areaId) {
+    const areaSelect = document.getElementById('res-area-id');
+    if (areaSelect && areaId) {
+        areaSelect.value = areaId;
+    }
+
+    // Set default date to tomorrow
+    const dateInput = document.getElementById('res-date');
+    if (dateInput && !dateInput.value) {
+        const tomorrow = new Date();
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        dateInput.value = tomorrow.toISOString().split('T')[0];
+    }
+
+    // If resident logged in, pre-select their unit
+    const unitSelect = document.getElementById('res-unit-id');
+    if (unitSelect && currentUser && (currentUser.role === 'owner' || currentUser.role === 'tenant') && currentUser.unit) {
+        unitSelect.value = currentUser.unit;
+    }
+
+    onReservationAreaChange();
+    openModal('modal-add-reservation');
+}
+
+function onReservationAreaChange() {
+    const areaId = document.getElementById('res-area-id')?.value;
+    const feeLabel = document.getElementById('res-fee-label');
+    const depLabel = document.getElementById('res-deposit-label');
+    const currency = settingsData.currency || '$';
+
+    if (!areaId) {
+        if (feeLabel) feeLabel.innerText = `${currency}0.00`;
+        if (depLabel) depLabel.innerText = `${currency}0.00`;
+        checkReservationUnitDebt();
+        return;
+    }
+
+    const area = (commonAreasData || []).find(x => x.id === areaId);
+    if (area) {
+        const fee = parseFloat(area.rental_fee || 0);
+        const dep = parseFloat(area.deposit || 0);
+        if (feeLabel) feeLabel.innerText = fee > 0 ? `${currency}${fee.toFixed(2)}` : 'Gratuito';
+        if (depLabel) depLabel.innerText = dep > 0 ? `${currency}${dep.toFixed(2)}` : 'Sin garantía';
+    }
+
+    checkReservationUnitDebt();
+}
+
+function checkReservationUnitDebt() {
+    const areaId = document.getElementById('res-area-id')?.value;
+    const unitId = document.getElementById('res-unit-id')?.value;
+    const warning = document.getElementById('res-debtor-warning');
+    const warningText = document.getElementById('res-debtor-text');
+    const submitBtn = document.getElementById('btn-submit-reservation');
+
+    if (!areaId || !unitId) {
+        if (warning) warning.style.display = 'none';
+        if (submitBtn) submitBtn.disabled = false;
+        return;
+    }
+
+    const area = (commonAreasData || []).find(x => x.id === areaId);
+    if (area && area.allow_debtors) {
+        // Area permits debtors
+        if (warning) warning.style.display = 'none';
+        if (submitBtn) submitBtn.disabled = false;
+        return;
+    }
+
+    // Check if unit owes debt
+    const debtor = (debtorsData || []).find(d => String(d.unit) === String(unitId));
+    const debt = debtor ? parseFloat(debtor.total_debt || 0) : 0;
+
+    if (debt > 0) {
+        if (warning) warning.style.display = 'block';
+        if (warningText) {
+            warningText.innerText = `El departamento ${unitId} registra una deuda pendiente de $${debt.toFixed(2)}. Las normas de este espacio restringen el uso a residentes con valores pendientes.`;
+        }
+        if (submitBtn) submitBtn.disabled = true;
+    } else {
+        if (warning) warning.style.display = 'none';
+        if (submitBtn) submitBtn.disabled = false;
+    }
+}
+
+async function handleReservationSubmit(e) {
+    e.preventDefault();
+    const common_area_id = document.getElementById('res-area-id')?.value;
+    const unit_id = document.getElementById('res-unit-id')?.value;
+    const date = document.getElementById('res-date')?.value;
+    const start_time = document.getElementById('res-start-time')?.value;
+    const end_time = document.getElementById('res-end-time')?.value;
+    const guest_count = parseInt(document.getElementById('res-guest-count')?.value || '1', 10);
+    const event_type = document.getElementById('res-event-type')?.value || 'Reunión';
+    const notes = document.getElementById('res-notes')?.value || '';
+
+    if (!common_area_id || !unit_id || !date || !start_time || !end_time) {
+        showToast("Por favor complete todos los campos obligatorios.", "error");
+        return;
+    }
+
+    try {
+        const res = await fetch('/api/common-areas/reservations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                common_area_id, unit_id, date, start_time, end_time,
+                guest_count, event_type, notes
+            })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            showToast("Solicitud de reserva registrada con éxito.", "success");
+            closeModal('modal-add-reservation');
+            document.getElementById('form-add-reservation')?.reset();
+            await fetchReservations();
+            await fetchAdditionalCharges();
+            await fetchDebtors();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al solicitar la reserva.", "error");
+        }
+    } catch (err) {
+        showToast("Error de conexión al solicitar reserva.", "error");
+    }
+}
+
+async function updateReservationStatus(resId, status) {
+    try {
+        const res = await fetch(`/api/common-areas/reservations/${resId}/status`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status })
+        });
+
+        if (res.ok) {
+            showToast(`Reserva actualizada a "${status}".`, "success");
+            await fetchReservations();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al cambiar estado de reserva.", "error");
+        }
+    } catch (e) {
+        showToast("Error de red al actualizar reserva.", "error");
+    }
+}
+
+async function cancelReservation(resId) {
+    if (!confirm("¿Deseas cancelar esta reserva? Si se generó un cargo por tarifa no pagado, será exonerado automáticamente.")) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/common-areas/reservations/${resId}`, {
+            method: 'DELETE'
+        });
+
+        if (res.ok) {
+            showToast("Reserva cancelada exitosamente.", "success");
+            await fetchReservations();
+            await fetchAdditionalCharges();
+            await fetchDebtors();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al cancelar reserva.", "error");
+        }
+    } catch (e) {
+        showToast("Error de conexión al cancelar reserva.", "error");
+    }
+}
+
+// ==========================================
+// PHASE 3: PROGRESSIVE WEB APP (PWA) SUPPORT
+// ==========================================
+
+let deferredInstallPrompt = null;
+
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/static/sw.js')
+            .then(reg => {
+                console.log('[PWA] Service Worker registrado con éxito:', reg.scope);
+                reg.update();
+            })
+            .catch(err => console.warn('[PWA] Error al registrar Service Worker:', err));
+    });
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    const btnInstall = document.getElementById('btn-pwa-install');
+    if (btnInstall) {
+        btnInstall.style.display = 'inline-flex';
+        lucide.createIcons();
+    }
+});
+
+async function triggerPwaInstall() {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    console.log('[PWA] Respuesta del usuario a la instalación:', outcome);
+    deferredInstallPrompt = null;
+    const btnInstall = document.getElementById('btn-pwa-install');
+    if (btnInstall) {
+        btnInstall.style.display = 'none';
+    }
+}
+
+// ==========================================
+// PHASE 3: AUTOMATED PAYMENT REMINDERS
+// ==========================================
+
+let currentReminderType = 'preventive';
+let remindersPreviewList = [];
+
+async function openPreviewRemindersModal(type) {
+    currentReminderType = type;
+    const modalTitle = document.getElementById('reminders-modal-title');
+    const modalDesc = document.getElementById('reminders-modal-desc');
+    const badgeCount = document.getElementById('reminders-count-badge');
+    const tbody = document.getElementById('reminders-preview-body');
+
+    if (modalTitle) {
+        modalTitle.innerText = type === 'preventive' 
+            ? 'Avisos Preventivos de Pago (Alícuotas del Mes)' 
+            : 'Avisos Urgentes de Mora y Recargo (Copropietarios con Deuda)';
+    }
+    if (modalDesc) {
+        modalDesc.innerText = type === 'preventive'
+            ? 'Se notificará a todos los departamentos con alícuotas del mes en estado pendiente antes del día de corte sin recargo.'
+            : 'Se notificará a los departamentos morosos con recargo por mora aplicado y solicitud de regularización inmediata.';
+    }
+
+    if (tbody) tbody.innerHTML = getTableSkeletonHtml(6, 4);
+    openModal('modal-reminders-preview');
+
+    try {
+        const res = await fetch(`/api/notifications/reminders/preview?reminder_type=${type}`);
+        if (res.ok) {
+            const data = await res.json();
+            remindersPreviewList = data.previews || [];
+            if (badgeCount) badgeCount.innerText = `${remindersPreviewList.length} destinatarios`;
+            renderRemindersPreviewTable();
+        } else {
+            showToast("Error al cargar previsualización de recordatorios.", "error");
+        }
+    } catch (err) {
+        showToast("Error de comunicación.", "error");
+    }
+}
+
+function renderRemindersPreviewTable() {
+    const tbody = document.getElementById('reminders-preview-body');
+    const currency = settingsData.currency || '$';
+    if (!tbody) return;
+    tbody.innerHTML = '';
+
+    if (!remindersPreviewList || remindersPreviewList.length === 0) {
+        tbody.innerHTML = getTableEmptyStateHtml(6, 'bell-off', 'Sin destinatarios pendientes', 'Todos los condóminos están al día con sus cuotas.');
+        if (window.lucide) lucide.createIcons();
+        return;
+    }
+
+    remindersPreviewList.forEach(item => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+            <td><strong>Depto ${escapeHtml(item.unit)}</strong></td>
+            <td>${escapeHtml(item.recipient)}</td>
+            <td>${escapeHtml(item.email || '-')}</td>
+            <td>${escapeHtml(item.phone || '-')}</td>
+            <td class="amount-cell text-success">${formatMoney(item.amount, currency)}</td>
+            <td style="max-width:250px; font-size:0.78rem; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(item.message_text)}">
+                ${escapeHtml(item.subject)}
+            </td>
+        `;
+        tbody.appendChild(tr);
+    });
+}
+
+async function executeSendReminders() {
+    const btn = document.getElementById('btn-send-reminders-confirmed');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerText = "Enviando notificaciones...";
+    }
+
+    try {
+        const res = await fetch('/api/notifications/reminders/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                reminder_type: currentReminderType,
+                channels: ["Email", "WhatsApp"]
+            })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            showToast(`Recordatorios enviados exitosamente a ${data.sent_count} destinatarios.`, "success");
+            closeModal('modal-reminders-preview');
+            await loadNotificationLogs();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al enviar recordatorios.", "error");
+        }
+    } catch (err) {
+        showToast("Error de conexión al enviar recordatorios.", "error");
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = '<i data-lucide="send"></i> Confirmar y Enviar Notificaciones';
+            lucide.createIcons();
+        }
+    }
+}
+
+// ==============================================================================
+// PHASE 4: AUDIT TRAIL, GOVERNANCE & BACKUPS
+// ==============================================================================
+
+let currentAuditLogsCache = [];
+
+async function loadAuditStats() {
+    try {
+        const res = await fetch('/api/audit-logs/stats');
+        if (res.ok) {
+            const data = await res.json();
+            const totalEl = document.getElementById('audit-metric-total');
+            if (totalEl) totalEl.innerText = data.total_events || 0;
+
+            const actions = data.actions_breakdown || {};
+            const creates = (actions['CREATE'] || 0) + (actions['EMIT'] || 0);
+            const updates = (actions['UPDATE'] || 0) + (actions['APPROVE'] || 0) + (actions['RECONCILE'] || 0);
+            const deletes = (actions['DELETE'] || 0) + (actions['REJECT'] || 0) + (actions['CANCEL'] || 0);
+
+            const cEl = document.getElementById('audit-metric-creates');
+            if (cEl) cEl.innerText = creates;
+            const uEl = document.getElementById('audit-metric-updates');
+            if (uEl) uEl.innerText = updates;
+            const dEl = document.getElementById('audit-metric-deletes');
+            if (dEl) dEl.innerText = deletes;
+        }
+    } catch (e) {
+        console.error("Error loading audit stats:", e);
+    }
+}
+
+async function loadAuditLogs() {
+    const tbody = document.querySelector('#table-audit-logs tbody');
+    if (!tbody) return;
+
+    const search = document.getElementById('audit-filter-search')?.value?.trim() || "";
+    const action = document.getElementById('audit-filter-action')?.value?.trim() || "";
+    const resource = document.getElementById('audit-filter-resource')?.value?.trim() || "";
+
+    let url = `/api/audit-logs?limit=100`;
+    if (search) url += `&search=${encodeURIComponent(search)}`;
+    if (action) url += `&action=${encodeURIComponent(action)}`;
+    if (resource) url += `&resource_type=${encodeURIComponent(resource)}`;
+
+    tbody.innerHTML = getTableSkeletonHtml(7, 5);
+
+    try {
+        const res = await fetch(url);
+        if (res.ok) {
+            const data = await res.json();
+            currentAuditLogsCache = data.logs || [];
+            if (currentAuditLogsCache.length === 0) {
+                tbody.innerHTML = getTableEmptyStateHtml(7, 'shield-check', 'Sin registros de auditoría', 'No se encontraron eventos coincidentes con los filtros seleccionados.');
+                if (window.lucide) lucide.createIcons();
+                return;
+            }
+
+            tbody.innerHTML = currentAuditLogsCache.map((l, idx) => {
+                const act = String(l.action || "").toUpperCase();
+                let badgeClass = "badge-blue";
+                if (["CREATE", "EMIT", "APPROVE"].includes(act)) badgeClass = "badge-green";
+                else if (["DELETE", "REJECT", "CANCEL"].includes(act)) badgeClass = "badge-red";
+                else if (["BACKUP", "RECONCILE"].includes(act)) badgeClass = "badge-purple";
+
+                const resType = l.resource_type || "general";
+                const resId = l.resource_id ? `<code style="font-size:0.78rem;">${l.resource_id}</code>` : "";
+
+                return `
+                    <tr>
+                        <td style="font-size: 0.82rem; white-space: nowrap;">${l.timestamp}</td>
+                        <td><span class="badge ${badgeClass}">${act}</span></td>
+                        <td><strong>${resType}</strong> ${resId}</td>
+                        <td><span style="font-weight: 500;">${l.user_id}</span> <small style="color: var(--text-muted);">(${l.user_role})</small></td>
+                        <td style="font-family: monospace; font-size: 0.8rem;">${l.ip_address || "127.0.0.1"}</td>
+                        <td style="max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${l.details || ""}">${l.details || "-"}</td>
+                        <td>
+                            <button class="btn btn-secondary-sm" style="padding: 3px 8px; font-size: 0.78rem;" onclick="openAuditDetailModal(${idx})">
+                                <i data-lucide="eye" style="width:13px;height:13px;"></i> Ver Diff
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+            if (window.lucide) lucide.createIcons();
+        } else {
+            tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--danger); padding: 20px;">Error al cargar bitácora. Permisos insuficientes.</td></tr>`;
+        }
+    } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--danger); padding: 20px;">Error de conexión con el servidor.</td></tr>`;
+    }
+}
+
+function clearAuditFilters() {
+    const s = document.getElementById('audit-filter-search');
+    const a = document.getElementById('audit-filter-action');
+    const r = document.getElementById('audit-filter-resource');
+    if (s) s.value = "";
+    if (a) a.value = "";
+    if (r) r.value = "";
+    loadAuditLogs();
+}
+
+function openAuditDetailModal(cacheIndex) {
+    const log = currentAuditLogsCache[cacheIndex];
+    if (!log) return;
+
+    const modalTitle = document.getElementById('audit-modal-title');
+    if (modalTitle) modalTitle.innerText = `Evento #${log.id || cacheIndex + 1}: ${log.action} en ${log.resource_type}`;
+
+    const badge = document.getElementById('audit-modal-action-badge');
+    if (badge) {
+        badge.innerText = log.action;
+        badge.className = `badge ${["DELETE", "REJECT", "CANCEL"].includes(log.action) ? 'badge-red' : (["CREATE", "APPROVE"].includes(log.action) ? 'badge-green' : 'badge-blue')}`;
+    }
+
+    const tEl = document.getElementById('audit-detail-timestamp');
+    if (tEl) tEl.innerText = log.timestamp || "-";
+
+    const rEl = document.getElementById('audit-detail-resource');
+    if (rEl) rEl.innerHTML = `${log.resource_type} ${log.resource_id ? `(<code>${log.resource_id}</code>)` : ""}`;
+
+    const uEl = document.getElementById('audit-detail-user');
+    if (uEl) uEl.innerText = `${log.user_id} [${log.user_role}]`;
+
+    const ipEl = document.getElementById('audit-detail-ip');
+    if (ipEl) ipEl.innerText = log.ip_address || "127.0.0.1";
+
+    const dEl = document.getElementById('audit-detail-desc');
+    if (dEl) dEl.innerText = log.details || "Sin detalles específicos.";
+
+    const formatDiff = (raw) => {
+        if (!raw) return "(Sin datos registrados)";
+        try {
+            const parsed = JSON.parse(raw);
+            return JSON.stringify(parsed, null, 2);
+        } catch {
+            return raw;
+        }
+    };
+
+    const bPre = document.getElementById('audit-detail-before');
+    if (bPre) bPre.innerText = formatDiff(log.before_state);
+
+    const aPre = document.getElementById('audit-detail-after');
+    if (aPre) aPre.innerText = formatDiff(log.after_state);
+
+    openModal('modal-audit-diff');
+    if (window.lucide) lucide.createIcons();
+}
+
+// Backups Management UI
+async function loadBackupsList() {
+    const tbody = document.querySelector('#table-backups-list tbody');
+    if (!tbody) return;
+
+    tbody.innerHTML = getTableSkeletonHtml(5, 3);
+
+    try {
+        const res = await fetch('/api/settings/backups');
+        if (res.ok) {
+            const data = await res.json();
+            const backups = data.backups || [];
+            if (backups.length === 0) {
+                tbody.innerHTML = getTableEmptyStateHtml(5, 'database', 'Sin respaldos generados aún', 'Haz clic en "Generar Respaldo Ahora" para crear tu primera copia de seguridad.');
+                if (window.lucide) lucide.createIcons();
+                return;
+            }
+
+            tbody.innerHTML = backups.map(b => `
+                <tr>
+                    <td><code>${b.filename}</code></td>
+                    <td><span class="badge ${b.type === 'SQLite DB' ? 'badge-blue' : (b.type === 'JSON Snapshot' ? 'badge-green' : 'badge-purple')}">${b.type}</span></td>
+                    <td>${b.size_kb} KB</td>
+                    <td style="font-size: 0.82rem;">${b.created_at}</td>
+                    <td>
+                        <a href="/api/settings/backups/download/${encodeURIComponent(b.filename)}" class="btn btn-secondary-sm" download style="display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; font-size: 0.8rem;">
+                            <i data-lucide="download" style="width:13px;height:13px;"></i> Descargar
+                        </a>
+                    </td>
+                </tr>
+            `).join('');
+            if (window.lucide) lucide.createIcons();
+        }
+    } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--danger); padding: 15px;">Error al cargar respaldos.</td></tr>`;
+    }
+}
+
+async function triggerImmediateBackup() {
+    showToast("Generando copia de seguridad de la base de datos y snapshot JSON...", "info");
+    try {
+        const res = await fetch('/api/settings/backups/create', { method: 'POST' });
+        if (res.ok) {
+            const data = await res.json();
+            showToast(`Respaldo generado con éxito: ${data.db_backup || data.json_snapshot}`, "success");
+            await loadBackupsList();
+            await loadAuditStats();
+        } else {
+            const err = await res.json();
+            showToast(err.detail || "Error al generar respaldo.", "error");
+        }
+    } catch (e) {
+        showToast("Error de conexión al generar respaldo.", "error");
+    }
+}
+
+
 

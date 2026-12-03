@@ -6,7 +6,7 @@ from datetime import datetime
 import gspread
 from google.oauth2.service_account import Credentials
 from sqlmodel import SQLModel, create_engine, Session, select, text
-from models import Unit, Aliquot, AdditionalCharge, Expense, BankTransaction, NotificationLog, User, OtherIncome, BoardMember, SystemConfig, InitialBalance
+from models import Unit, Aliquot, AdditionalCharge, Expense, BankTransaction, NotificationLog, User, OtherIncome, BoardMember, SystemConfig, InitialBalance, Building, CommonArea, CommonAreaReservation, PettyCashTransaction, AuditLog
 from crypto_helper import encrypt_secret, decrypt_secret, is_encrypted
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
@@ -151,6 +151,18 @@ class SheetsManager:
         except Exception:
             pass
 
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE additional_charges ADD COLUMN initial_amount FLOAT DEFAULT 0.0"))
+        except Exception:
+            pass
+
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE additional_charges ADD COLUMN abonos_history TEXT DEFAULT ''"))
+        except Exception:
+            pass
+
         # Migrations for system_configs condo_address and condo_ruc
         for col in ["condo_address", "condo_ruc"]:
             try:
@@ -158,6 +170,31 @@ class SheetsManager:
                     conn.execute(text(f"ALTER TABLE system_configs ADD COLUMN {col} VARCHAR DEFAULT ''"))
             except Exception:
                 pass
+
+        # Migrations for units building_id, floor, and aliquot_percentage
+        for col, col_type, col_def in [
+            ("building_id", "VARCHAR", "'TORRE-6'"),
+            ("floor", "INTEGER", "1"),
+            ("aliquot_percentage", "FLOAT", "0.0")
+        ]:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE units ADD COLUMN {col} {col_type} DEFAULT {col_def}"))
+            except Exception:
+                pass
+
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text("UPDATE units SET building_id = 'TORRE-6' WHERE building_id IS NULL OR building_id = ''"))
+        except Exception:
+            pass
+
+        # Migration for system_configs reserve_fund_percentage
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE system_configs ADD COLUMN reserve_fund_percentage FLOAT DEFAULT 5.0"))
+        except Exception:
+            pass
 
     def seed_db_if_empty(self):
         with Session(self.engine) as session:
@@ -242,6 +279,70 @@ class SheetsManager:
                 session.commit()
                 print("[DB Migration] InitialBalance table initialized in database.")
 
+            # Seed default building if none exists
+            try:
+                any_building = session.exec(select(Building)).first()
+                if any_building is None:
+                    default_building = Building(
+                        id="TORRE-6",
+                        name="Torre 6 - Casales San Pedro",
+                        address=self.config.get("condo_address", "Av. Napo y Av. Pedro Pinto G"),
+                        floors_count=5,
+                        default_aliquot_base=float(self.config.get("default_aliquot_base", 25.0)),
+                        bank_account="Pichincha Cta. Corriente",
+                        notes="Edificio Principal",
+                        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    )
+                    session.add(default_building)
+                    session.commit()
+                    print("[DB Migration] Default Building 'TORRE-6' seeded.")
+            except Exception as b_err:
+                print(f"[DB Migration] Building seed error: {b_err}")
+
+            # Seed default Common Areas if none exists
+            try:
+                any_common_area = session.exec(select(CommonArea)).first()
+                if any_common_area is None:
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    salon = CommonArea(
+                        id="SALON-COMUNAL",
+                        building_id=None,
+                        name="Salón Comunal / Eventos",
+                        description="Espacio amplio para asambleas, reuniones y eventos familiares.",
+                        capacity=50,
+                        rental_fee=20.0,
+                        deposit_amount=30.0,
+                        opening_time="09:00",
+                        closing_time="22:00",
+                        is_active=True,
+                        requires_approval=True,
+                        allow_debtors=False,
+                        rules_text="1. Cuidar el mobiliario.\n2. No exceder el aforo de 50 personas.\n3. Entregar limpio tras finalizar el evento.\n4. Moderar el volumen a partir de las 21:00.",
+                        created_at=now_str
+                    )
+                    bbq = CommonArea(
+                        id="ZONA-BBQ",
+                        building_id=None,
+                        name="Zona BBQ / Parrilla",
+                        description="Pérgola con asador para reuniones sociales y familiares al aire libre.",
+                        capacity=20,
+                        rental_fee=10.0,
+                        deposit_amount=15.0,
+                        opening_time="10:00",
+                        closing_time="20:00",
+                        is_active=True,
+                        requires_approval=True,
+                        allow_debtors=False,
+                        rules_text="1. Apagar totalmente el carbón al terminar.\n2. Retirar los desperdicios.\n3. Dejar la parrilla y mesa limpias.",
+                        created_at=now_str
+                    )
+                    session.add(salon)
+                    session.add(bbq)
+                    session.commit()
+                    print("[DB Migration] Default Common Areas seeded.")
+            except Exception as ca_err:
+                print(f"[DB Migration] Common areas seed error: {ca_err}")
+
             # Only seed mock test data from local_database.json if in TESTING mode and not using postgres
             db_type = str(self.config.get("db_type", "sqlite")).strip().lower()
             is_testing = (os.environ.get("TESTING") == "True")
@@ -313,6 +414,7 @@ class SheetsManager:
             "currency": "$",
             "initial_bank_balance": 0.0,
             "initial_reserve_fund": 0.0,
+            "reserve_fund_percentage": 5.0,
             "default_aliquot_base": 70.0,
             "smtp_host": "",
             "smtp_port": 587,
@@ -458,6 +560,7 @@ class SheetsManager:
 
     def load_data(self):
         self.data = {
+            "buildings": [],
             "units": [],
             "aliquots": [],
             "additional_charges": [],
@@ -466,6 +569,10 @@ class SheetsManager:
             "notification_logs": [],
             "other_incomes": [],
             "board_members": [],
+            "common_areas": [],
+            "common_area_reservations": [],
+            "petty_cash_transactions": [],
+            "audit_logs": [],
             "system_config": None,
             "initial_balances": None
         }
@@ -473,6 +580,7 @@ class SheetsManager:
         # Load from SQLite / PostgreSQL
         try:
             with Session(self.engine) as session:
+                self.data["buildings"] = [b.model_dump() for b in session.exec(select(Building)).all()]
                 self.data["units"] = [u.model_dump() for u in session.exec(select(Unit)).all()]
                 self.data["aliquots"] = [a.model_dump() for a in session.exec(select(Aliquot)).all()]
                 self.data["additional_charges"] = [c.model_dump() for c in session.exec(select(AdditionalCharge)).all()]
@@ -481,6 +589,10 @@ class SheetsManager:
                 self.data["notification_logs"] = [n.model_dump() for n in session.exec(select(NotificationLog)).all()]
                 self.data["other_incomes"] = [o.model_dump() for o in session.exec(select(OtherIncome)).all()]
                 self.data["board_members"] = [m.model_dump() for m in session.exec(select(BoardMember)).all()]
+                self.data["common_areas"] = [c.model_dump() for c in session.exec(select(CommonArea)).all()]
+                self.data["common_area_reservations"] = [r.model_dump() for r in session.exec(select(CommonAreaReservation)).all()]
+                self.data["petty_cash_transactions"] = [p.model_dump() for p in session.exec(select(PettyCashTransaction)).all()]
+                self.data["audit_logs"] = [a.model_dump() for a in session.exec(select(AuditLog)).all()]
                 db_cfg = session.exec(select(SystemConfig).where(SystemConfig.id == 1)).first()
                 if db_cfg:
                     self.data["system_config"] = db_cfg.model_dump()
@@ -715,6 +827,38 @@ class SheetsManager:
                     else:
                         session.merge(BoardMember(**m))
 
+                # Merge Buildings
+                for b in self.data.get("buildings", []):
+                    session.merge(Building(**b))
+
+                # Merge Common Areas
+                for ca in self.data.get("common_areas", []):
+                    session.merge(CommonArea(**ca))
+
+                # Merge Common Area Reservations
+                for r in self.data.get("common_area_reservations", []):
+                    session.merge(CommonAreaReservation(**r))
+
+                # Merge Petty Cash Transactions
+                for p in self.data.get("petty_cash_transactions", []):
+                    if p.get("id") is None:
+                        db_p = PettyCashTransaction(**p)
+                        session.add(db_p)
+                        session.flush()
+                        p["id"] = db_p.id
+                    else:
+                        session.merge(PettyCashTransaction(**p))
+
+                # Merge Audit Logs
+                for a in self.data.get("audit_logs", []):
+                    if a.get("id") is None:
+                        db_a = AuditLog(**a)
+                        session.add(db_a)
+                        session.flush()
+                        a["id"] = db_a.id
+                    else:
+                        session.merge(AuditLog(**a))
+
                 session.commit()
         except Exception as e:
             safe_err = str(e).encode('ascii', errors='replace').decode('ascii')
@@ -771,6 +915,11 @@ class SheetsManager:
         # Other incomes revenue (bank interest, rentals, donations, miscellaneous)
         total_revenue += sum(float(o.get("amount", 0.0) or 0.0) for o in self.data.get("other_incomes", []))
 
+        # Unreconciled bank deposits (money already in bank account awaiting allocation)
+        unreconciled_deposits = sum(float(b.get("amount", 0.0) or 0.0) for b in self.data.get("bank_statement", []) if not b.get("reconciled"))
+        total_reconciled_revenue = round(total_revenue, 2)
+        total_revenue = round(total_revenue + unreconciled_deposits, 2)
+
         total_expenses = sum(e["amount"] for e in self.data["expenses"])
 
         # Calculate debtors list
@@ -801,16 +950,22 @@ class SheetsManager:
 
         return {
             "total_revenue": total_revenue,
+            "total_reconciled_revenue": total_reconciled_revenue,
+            "unreconciled_deposits": round(unreconciled_deposits, 2),
             "total_expenses": total_expenses,
             "net_balance": initial_balance + total_revenue - total_expenses,
             "total_debt": total_debt,
             "debtors_count": len([d for d in debtors_summary if d["total_debt"] > 0]),
+            "current_month": current_month,
+            "current_year": current_year,
+            "current_month_paid_count": paid_curr,
+            "current_month_total_count": total_curr,
             "current_month_progress": round(progress, 1),
             "currency": self.config.get("currency", "$"),
             "initial_bank_balance": initial_balance
         }
 
-    def get_debtors(self):
+    def get_debtors(self, unit=None, search=None):
         # Group by unit
         debtors = {}
         for u in self.data["units"]:
@@ -818,12 +973,17 @@ class SheetsManager:
             debtors[u_id] = {
                 "unit": u_id,
                 "owner": u.get("owner", ""),
+                "tenant": u.get("tenant", "") or "",
+                "phone": u.get("phone1") or u.get("phone2") or "-",
+                "email": u.get("email1") or u.get("email2") or "-",
                 "unpaid_aliquots_count": 0,
                 "unpaid_aliquots_amount": 0.0,
                 "unpaid_charges_amount": 0.0,
                 "late_fees": 0.0,
                 "total_debt": 0.0,
-                "details": []
+                "details": [],
+                "charges_detail": [],
+                "charges_str": "-"
             }
 
         def _get_entry(raw_uid):
@@ -833,16 +993,22 @@ class SheetsManager:
                 debtors[clean_uid] = {
                     "unit": clean_uid,
                     "owner": u_obj.get("owner") or f"Depto {clean_uid}",
+                    "tenant": u_obj.get("tenant", "") or "",
+                    "phone": u_obj.get("phone1") or u_obj.get("phone2") or "-",
+                    "email": u_obj.get("email1") or u_obj.get("email2") or "-",
                     "unpaid_aliquots_count": 0,
                     "unpaid_aliquots_amount": 0.0,
                     "unpaid_charges_amount": 0.0,
                     "late_fees": 0.0,
                     "total_debt": 0.0,
-                    "details": []
+                    "details": [],
+                    "charges_detail": [],
+                    "charges_str": "-"
                 }
             return debtors[clean_uid]
 
         # Add unpaid aliquots
+        pending_aliquot_fines = set()
         for a in self.data["aliquots"]:
             if a.get("status") in ["Pendiente", "Validación Manual"]:
                 unit_entry = _get_entry(a.get("unit"))
@@ -864,6 +1030,8 @@ class SheetsManager:
                         unit_entry["unpaid_aliquots_count"] += 1
                     unit_entry["unpaid_aliquots_amount"] += amt
                     unit_entry["late_fees"] += implied_fee
+                    if implied_fee > 0:
+                        pending_aliquot_fines.add(f"MULTA-{str(a.get('unit')).strip()}-{a.get('year')}-{a.get('month')}")
 
                     if amt > 0 and implied_fee > 0:
                         detail_str = f"Alícuota {a.get('month')} {a.get('year')} ({self.config.get('currency', '$')}{amt:.2f}) + Multa ({self.config.get('currency', '$')}{implied_fee:.2f})"
@@ -874,18 +1042,47 @@ class SheetsManager:
                     unit_entry["details"].append(detail_str)
 
         # Add unpaid additional charges
-        for c in self.data["additional_charges"]:
+        for c in self.data.get("additional_charges", []):
+            if c.get("id") in pending_aliquot_fines:
+                continue
             if c.get("status") in ["Pendiente", "Validación Manual"]:
                 unit_entry = _get_entry(c.get("unit"))
                 amt = float(c.get("amount", 0.0) or 0.0)
-                unit_entry["unpaid_charges_amount"] += amt
-                unit_entry["details"].append(f"{c.get('type')}: {c.get('description')} ({self.config.get('currency', '$')}{amt:.2f})")
+                paid_amt = float(c.get("paid_amount", 0.0) or 0.0)
+                net_charge = max(0.0, amt)
+                if net_charge > 0:
+                    charge_type = c.get("type") or "Cargo Extra"
+                    charge_desc = c.get("description") or "-"
+                    if charge_type in ["Multa por Mora", "Multa"]:
+                        unit_entry["late_fees"] += net_charge
+                    else:
+                        unit_entry["unpaid_charges_amount"] += net_charge
+                    if paid_amt > 0:
+                        detail_str = f"{charge_type}: {charge_desc} (Saldo: {self.config.get('currency', '$')}{net_charge:.2f} | Abonado: {self.config.get('currency', '$')}{paid_amt:.2f})"
+                    else:
+                        detail_str = f"{charge_type}: {charge_desc} ({self.config.get('currency', '$')}{net_charge:.2f})"
+                    unit_entry["details"].append(detail_str)
+                    unit_entry["charges_detail"].append(detail_str)
 
         # Final totals
         result = []
         for unit_id, d in debtors.items():
             d["total_debt"] = round(d["unpaid_aliquots_amount"] + d["unpaid_charges_amount"] + d["late_fees"], 2)
+            d["unpaid_aliquots_amount"] = round(d["unpaid_aliquots_amount"], 2)
+            d["unpaid_charges_amount"] = round(d["unpaid_charges_amount"], 2)
+            d["late_fees"] = round(d["late_fees"], 2)
+            d["charges_str"] = ", ".join(d["charges_detail"]) if d["charges_detail"] else "-"
+
             if d["total_debt"] > 0:
+                if unit and unit != "all" and str(unit_id) != str(unit):
+                    continue
+                if search:
+                    s = str(search).strip().lower()
+                    owner_str = (d.get("owner") or "").lower()
+                    tenant_str = (d.get("tenant") or "").lower()
+                    unit_str = str(d.get("unit") or "").lower()
+                    if s not in owner_str and s not in tenant_str and s not in unit_str:
+                        continue
                 result.append(d)
 
         # Sort by highest debt
@@ -893,19 +1090,30 @@ class SheetsManager:
         return result
 
     def get_aliquots_with_details(self):
-        # We merge aliquot info with owner details
-        owner_map = {u["id"]: u["owner"] for u in self.data["units"]}
+        # We merge aliquot info with owner and tenant details
+        unit_map = {}
+        for u in self.data["units"]:
+            unit_map[str(u.get("id"))] = u
+            if "id" in u:
+                unit_map[u["id"]] = u
+
         enhanced_aliquots = []
         for a in self.data["aliquots"]:
             item = a.copy()
-            item["owner"] = owner_map.get(a["unit"], "Desconocido")
+            unit_info = unit_map.get(str(a.get("unit")), unit_map.get(a.get("unit"), {}))
+            item["owner"] = a.get("owner_name") or unit_info.get("owner", "Desconocido")
+            item["tenant"] = a.get("tenant_name") or unit_info.get("tenant", "") or ""
             if item.get("status") in ["Pendiente", "Validación Manual"]:
-                stored_fee = float(item.get("late_fee", 0.0) or 0.0)
-                item["late_fee"] = self.calculate_pending_aliquot_late_fee(
-                    item.get("month"),
-                    item.get("year"),
-                    current_late_fee=stored_fee
-                )
+                p_date = item.get("payment_date")
+                if p_date:
+                    item["late_fee"] = self.check_late_fee(p_date, item.get("month"), item.get("year"))
+                else:
+                    stored_fee = float(item.get("late_fee", 0.0) or 0.0)
+                    item["late_fee"] = self.calculate_pending_aliquot_late_fee(
+                        item.get("month"),
+                        item.get("year"),
+                        current_late_fee=stored_fee
+                    )
             enhanced_aliquots.append(item)
         return enhanced_aliquots
 
@@ -913,18 +1121,95 @@ class SheetsManager:
         return sorted(self.data["expenses"], key=lambda x: x["date"], reverse=True)
 
     def get_additional_charges_with_details(self):
-        owner_map = {u["id"]: u["owner"] for u in self.data["units"]}
+        unit_map = {}
+        for u in self.data["units"]:
+            unit_map[str(u.get("id"))] = u
+            if "id" in u:
+                unit_map[u["id"]] = u
+
         enhanced_charges = []
         for c in self.data["additional_charges"]:
             item = c.copy()
-            item["owner"] = owner_map.get(c["unit"], "Desconocido")
+            unit_info = unit_map.get(str(c.get("unit")), unit_map.get(c.get("unit"), {}))
+            item["owner"] = c.get("owner_name") or unit_info.get("owner", "Desconocido")
+            item["tenant"] = c.get("tenant_name") or unit_info.get("tenant", "") or ""
+            item["abonos"] = self.get_charge_abonos(c)
+            init_amt = float(c.get("initial_amount") or 0.0)
+            if init_amt <= 0:
+                init_amt = float(c.get("amount", 0.0) or 0.0) + float(c.get("paid_amount", 0.0) or 0.0)
+            item["initial_amount"] = init_amt
             enhanced_charges.append(item)
         return enhanced_charges
+
+    def get_charge_abonos(self, c):
+        """
+        Returns a structured list of abonos for an additional charge:
+        [{"date": "YYYY-MM-DD", "reference": "REF", "amount": 0.0, "status": "..."}]
+        """
+        raw_history = c.get("abonos_history")
+        if raw_history:
+            try:
+                parsed = json.loads(raw_history)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    return parsed
+            except Exception:
+                pass
+
+        dates = [d.strip() for d in str(c.get("payment_date", "")).split(",") if d.strip()]
+        refs = [r.strip() for r in str(c.get("reference", "")).split(",") if r.strip()]
+        paid_amount = float(c.get("paid_amount", 0.0) or 0.0)
+        is_paid = (c.get("status") == "Pagado")
+        total_col = paid_amount if paid_amount > 0 else float(c.get("amount", 0.0) or 0.0)
+
+        if not dates:
+            return []
+
+        bank_by_ref = {str(b.get("reference", "")).strip().lower(): float(b.get("amount") or 0.0) for b in self.data.get("bank_statement", []) if b.get("reference")}
+        aliquot_paid_by_ref = {}
+        for a in self.data.get("aliquots", []):
+            a_refs = [r.strip().lower() for r in str(a.get("reference", "")).split(",") if r.strip()]
+            for r in a_refs:
+                aliquot_paid_by_ref[r] = aliquot_paid_by_ref.get(r, 0.0) + float(a.get("paid_amount") or a.get("amount") or 0.0)
+
+        abonos = []
+        if len(dates) > 1:
+            for idx, p_date in enumerate(dates):
+                p_ref = refs[idx] if idx < len(refs) else (refs[-1] if refs else "-")
+                ref_key = p_ref.lower()
+                bank_amt = bank_by_ref.get(ref_key, 0.0)
+                al_amt = aliquot_paid_by_ref.get(ref_key, 0.0)
+                if bank_amt > al_amt and bank_amt > 0:
+                    p_amount = round(bank_amt - al_amt, 2)
+                else:
+                    p_amount = round(total_col / len(dates), 2)
+                p_status = "Pagado Total" if (is_paid and idx == len(dates) - 1) else "Abono Parcial"
+                abonos.append({
+                    "date": p_date,
+                    "reference": p_ref,
+                    "amount": p_amount,
+                    "status": p_status
+                })
+        else:
+            p_ref = refs[0] if refs else (c.get("reference") or "-")
+            ref_key = p_ref.lower()
+            bank_amt = bank_by_ref.get(ref_key, 0.0)
+            al_amt = aliquot_paid_by_ref.get(ref_key, 0.0)
+            if bank_amt > al_amt and bank_amt > 0:
+                p_amount = round(bank_amt - al_amt, 2)
+            else:
+                p_amount = round(total_col, 2)
+            abonos.append({
+                "date": dates[0],
+                "reference": p_ref,
+                "amount": p_amount,
+                "status": "Pagado Total" if is_paid else "Abono Parcial"
+            })
+        return abonos
 
     def get_bank_statement_list(self):
         return sorted(self.data["bank_statement"], key=lambda x: x["date"], reverse=True)
 
-    def get_payments_report_data(self, start_date=None, end_date=None, unit=None, category=None):
+    def get_payments_report_data(self, start_date=None, end_date=None, unit=None, category=None, search=None):
         """
         Gathers all collected payments across:
         - Paid aliquots & partial abonos
@@ -933,6 +1218,16 @@ class SheetsManager:
         """
         rows = []
         owner_map = {str(u["id"]): u for u in self.data["units"]}
+
+        # Build mapping of bank transactions and aliquot allocations to accurately distribute abonos
+        bank_by_ref = {str(b.get("reference", "")).strip().lower(): float(b.get("amount") or 0.0) for b in self.data.get("bank_statement", []) if b.get("reference")}
+        aliquot_paid_by_ref = {}
+        for a in self.data.get("aliquots", []):
+            refs = [r.strip().lower() for r in str(a.get("reference", "")).split(",") if r.strip()]
+            for r in refs:
+                amt = float(a.get("amount", 0.0) or 0.0)
+                paid = float(a.get("paid_amount", 0.0) or 0.0)
+                aliquot_paid_by_ref[r] = aliquot_paid_by_ref.get(r, 0.0) + (paid if paid > 0 else amt)
 
         # 1. Aliquots
         for a in self.data.get("aliquots", []):
@@ -944,7 +1239,6 @@ class SheetsManager:
             if is_paid or paid_amount > 0:
                 base_collected = paid_amount if (paid_amount > 0.0 and (not is_paid or aliquot_amount == 0.0)) else aliquot_amount
                 amount_collected = (base_collected + late_fee) if is_paid else paid_amount
-                pay_date = a.get("payment_date") or ""
                 unit_str = str(a.get("unit", ""))
                 u_obj = owner_map.get(unit_str, {})
 
@@ -955,57 +1249,90 @@ class SheetsManager:
                 if not is_paid:
                     concept = f"Abono Alícuota {a.get('month')} {a.get('year')}"
 
-                rows.append({
-                    "id": a.get("id"),
-                    "date": pay_date,
-                    "unit": unit_str,
-                    "category": "Alícuota",
-                    "concept": concept,
-                    "payer": payer,
-                    "reference": a.get("reference") or "-",
-                    "amount": round(amount_collected, 2),
-                    "base_amount": round(base_collected if is_paid else paid_amount, 2),
-                    "late_fee": round(late_fee if is_paid else 0.0, 2),
-                    "status": status_label,
-                    "is_reconciled": True,
-                    "comprobante_url": a.get("comprobante_url") or "",
-                    "receipt_url": f"/api/receipts/aliquot/{a.get('id')}/pdf" if is_paid else ""
-                })
+                dates = [d.strip() for d in str(a.get("payment_date", "")).split(",") if d.strip()]
+                refs = [r.strip() for r in str(a.get("reference", "")).split(",") if r.strip()]
+
+                if len(dates) > 1:
+                    for idx, p_date in enumerate(dates):
+                        p_ref = refs[idx] if idx < len(refs) else (refs[-1] if refs else "-")
+                        p_amount = round(amount_collected / len(dates), 2)
+                        p_status = "Pagado Total" if (is_paid and idx == len(dates) - 1) else "Abono Parcial"
+                        rows.append({
+                            "id": f"{a.get('id')}-p{idx + 1}",
+                            "date": p_date,
+                            "unit": unit_str,
+                            "category": "Alícuota",
+                            "concept": f"Alícuota Ordinaria {a.get('month')} {a.get('year')} (Abono {idx + 1})",
+                            "payer": payer,
+                            "reference": p_ref,
+                            "amount": p_amount,
+                            "base_amount": p_amount,
+                            "late_fee": 0.0,
+                            "status": p_status,
+                            "is_reconciled": True,
+                            "comprobante_url": a.get("comprobante_url") or "",
+                            "receipt_url": f"/api/receipts/aliquot/{a.get('id')}/pdf" if is_paid else ""
+                        })
+                else:
+                    pay_date = dates[0] if dates else ""
+                    ref_str = refs[0] if refs else (a.get("reference") or "-")
+                    rows.append({
+                        "id": a.get("id"),
+                        "date": pay_date,
+                        "unit": unit_str,
+                        "category": "Alícuota",
+                        "concept": concept,
+                        "payer": payer,
+                        "reference": ref_str,
+                        "amount": round(amount_collected, 2),
+                        "base_amount": round(base_collected if is_paid else paid_amount, 2),
+                        "late_fee": round(late_fee if is_paid else 0.0, 2),
+                        "status": status_label,
+                        "is_reconciled": True,
+                        "comprobante_url": a.get("comprobante_url") or "",
+                        "receipt_url": f"/api/receipts/aliquot/{a.get('id')}/pdf" if is_paid else ""
+                    })
 
         # 2. Additional Charges
         for c in self.data.get("additional_charges", []):
             is_paid = (c.get("status") == "Pagado")
             paid_amount = float(c.get("paid_amount", 0.0) or 0.0)
-            charge_amount = float(c.get("amount", 0.0) or 0.0)
 
             if is_paid or paid_amount > 0:
-                amount_collected = paid_amount if paid_amount > 0.0 else charge_amount
-                pay_date = c.get("payment_date") or c.get("issue_date") or ""
                 unit_str = str(c.get("unit", ""))
                 u_obj = owner_map.get(unit_str, {})
-
                 payer = c.get("paid_by") or c.get("owner_name") or u_obj.get("owner") or c.get("tenant_name") or u_obj.get("tenant") or self.get_receipt_recipient_name(unit_str)
-
                 charge_type = c.get("type") or "Cargo Adicional"
-                status_label = "Pagado Total" if is_paid else "Abono Parcial"
-                concept = f"{charge_type}: {c.get('description', '')}"
 
-                rows.append({
-                    "id": c.get("id"),
-                    "date": pay_date,
-                    "unit": unit_str,
-                    "category": charge_type,
-                    "concept": concept,
-                    "payer": payer,
-                    "reference": c.get("reference") or "-",
-                    "amount": round(amount_collected, 2),
-                    "base_amount": round(amount_collected, 2),
-                    "late_fee": 0.0,
-                    "status": status_label,
-                    "is_reconciled": True,
-                    "comprobante_url": c.get("comprobante_url") or "",
-                    "receipt_url": f"/api/receipts/charge/{c.get('id')}/pdf" if is_paid else ""
-                })
+                abonos = self.get_charge_abonos(c)
+                if abonos:
+                    has_multiple = len(abonos) > 1
+                    for idx, ab in enumerate(abonos):
+                        p_date = ab.get("date") or c.get("issue_date") or ""
+                        p_ref = ab.get("reference") or "-"
+                        p_amount = float(ab.get("amount", 0.0) or 0.0)
+                        p_status = ab.get("status") or ("Pagado Total" if (is_paid and idx == len(abonos) - 1) else "Abono Parcial")
+                        concept = f"{charge_type}: {c.get('description', '')}"
+                        if has_multiple:
+                            concept += f" (Abono {idx + 1})"
+
+                        row_id = f"{c.get('id')}-ab{idx + 1}" if has_multiple else c.get("id")
+                        rows.append({
+                            "id": row_id,
+                            "date": p_date,
+                            "unit": unit_str,
+                            "category": charge_type,
+                            "concept": concept,
+                            "payer": payer,
+                            "reference": p_ref,
+                            "amount": round(p_amount, 2),
+                            "base_amount": round(p_amount, 2),
+                            "late_fee": 0.0,
+                            "status": p_status,
+                            "is_reconciled": True,
+                            "comprobante_url": c.get("comprobante_url") or "",
+                            "receipt_url": f"/api/receipts/charge/{c.get('id')}/pdf" if (is_paid or paid_amount > 0) else ""
+                        })
 
         # 3. Other Incomes
         for o in self.data.get("other_incomes", []):
@@ -1077,6 +1404,17 @@ class SheetsManager:
                     continue
                 elif cat_lower in ["conciliados", "conciliado"] and not r.get("is_reconciled", True):
                     continue
+            # Search filtering (matches payer, owner, tenant, concept, or unit)
+            if search:
+                s = str(search).strip().lower()
+                u_info = owner_map.get(str(r.get("unit")), {})
+                matches_payer = s in (r.get("payer") or "").lower()
+                matches_owner = s in (u_info.get("owner") or "").lower()
+                matches_tenant = s in (u_info.get("tenant") or "").lower()
+                matches_concept = s in (r.get("concept") or "").lower()
+                matches_unit = s in str(r.get("unit") or "").lower()
+                if not (matches_payer or matches_owner or matches_tenant or matches_concept or matches_unit):
+                    continue
             filtered_rows.append(r)
 
         # Sort by date descending
@@ -1118,11 +1456,12 @@ class SheetsManager:
                 "start_date": start_date or "",
                 "end_date": end_date or "",
                 "unit": unit or "all",
-                "category": category or "all"
+                "category": category or "all",
+                "search": search or ""
             }
         }
 
-    def get_debtors_report_data(self, unit=None, min_debt=0.0, status_filter=None):
+    def get_debtors_report_data(self, unit=None, min_debt=0.0, status_filter=None, search=None):
         """
         Consolidates debts per unit including unpaid aliquots, late fees, and additional charges.
         """
@@ -1134,6 +1473,7 @@ class SheetsManager:
             debtors_map[u_id] = {
                 "unit": u_id,
                 "owner": u.get("owner", ""),
+                "tenant": u.get("tenant", "") or "",
                 "phone": u.get("phone1") or u.get("phone2") or "-",
                 "email": u.get("email1") or u.get("email2") or "-",
                 "unpaid_aliquots_count": 0,
@@ -1152,6 +1492,7 @@ class SheetsManager:
                 debtors_map[clean_uid] = {
                     "unit": clean_uid,
                     "owner": u_obj.get("owner") or f"Depto {clean_uid}",
+                    "tenant": u_obj.get("tenant", "") or "",
                     "phone": u_obj.get("phone1") or u_obj.get("phone2") or "-",
                     "email": u_obj.get("email1") or u_obj.get("email2") or "-",
                     "unpaid_aliquots_count": 0,
@@ -1165,6 +1506,7 @@ class SheetsManager:
             return debtors_map[clean_uid]
 
         # Calculate Unpaid Aliquots
+        pending_aliquot_fines = set()
         for a in self.data.get("aliquots", []):
             if a.get("status") in ["Pendiente", "Validación Manual"]:
                 unit_entry = _get_entry(a.get("unit"))
@@ -1185,6 +1527,8 @@ class SheetsManager:
                         unit_entry["unpaid_aliquots_count"] += 1
                     unit_entry["aliquots_debt"] += base_amt
                     unit_entry["late_fees"] += late_fee
+                    if late_fee > 0:
+                        pending_aliquot_fines.add(f"MULTA-{str(a.get('unit')).strip()}-{a.get('year')}-{a.get('month')}")
 
                     if base_amt > 0 and late_fee > 0:
                         period_str = f"{a.get('month')} {a.get('year')} ({self.config.get('currency', '$')}{base_amt:.2f} + Multa: {self.config.get('currency', '$')}{late_fee:.2f})"
@@ -1196,12 +1540,24 @@ class SheetsManager:
 
         # Calculate Unpaid Additional Charges
         for c in self.data.get("additional_charges", []):
+            if c.get("id") in pending_aliquot_fines:
+                continue
             if c.get("status") in ["Pendiente", "Validación Manual"]:
                 unit_entry = _get_entry(c.get("unit"))
                 amt = float(c.get("amount", 0.0) or 0.0)
-                net_charge = amt
-                unit_entry["charges_debt"] += net_charge
-                unit_entry["unpaid_charges"].append(f"{c.get('type')}: {c.get('description')} ({self.config.get('currency', '$')}{net_charge:.2f})")
+                paid_amt = float(c.get("paid_amount", 0.0) or 0.0)
+                net_charge = max(0.0, amt)
+                if net_charge > 0:
+                    charge_type = c.get("type") or "Cargo Extra"
+                    charge_desc = c.get("description") or "-"
+                    if charge_type in ["Multa por Mora", "Multa"]:
+                        unit_entry["late_fees"] += net_charge
+                    else:
+                        unit_entry["charges_debt"] += net_charge
+                    if paid_amt > 0:
+                        unit_entry["unpaid_charges"].append(f"{charge_type}: {charge_desc} (Saldo: {self.config.get('currency', '$')}{net_charge:.2f} | Abonado: {self.config.get('currency', '$')}{paid_amt:.2f})")
+                    else:
+                        unit_entry["unpaid_charges"].append(f"{charge_type}: {charge_desc} ({self.config.get('currency', '$')}{net_charge:.2f})")
 
         # Compile final rows
         rows = []
@@ -1238,6 +1594,13 @@ class SheetsManager:
                     continue
                 elif status_filter == "up_to_date" and d["total_debt"] > 0.01:
                     continue
+            if search:
+                s = str(search).strip().lower()
+                owner_str = (d.get("owner") or "").lower()
+                tenant_str = (d.get("tenant") or "").lower()
+                unit_str = str(d.get("unit") or "").lower()
+                if s not in owner_str and s not in tenant_str and s not in unit_str:
+                    continue
 
             rows.append(d)
 
@@ -1269,11 +1632,12 @@ class SheetsManager:
             "filters": {
                 "unit": unit or "all",
                 "min_debt": min_debt,
-                "status_filter": status_filter or "all"
+                "status_filter": status_filter or "all",
+                "search": search or ""
             }
         }
 
-    def get_unreconciled_report_data(self, start_date=None, end_date=None, record_type=None):
+    def get_unreconciled_report_data(self, start_date=None, end_date=None, record_type=None, search=None):
         """
         Consolidates unreconciled records:
         - Resident vouchers in 'Validación Manual'
@@ -1281,6 +1645,7 @@ class SheetsManager:
         """
         rows = []
         owner_map = {str(u["id"]): u.get("owner", "") for u in self.data.get("units", [])}
+        tenant_map = {str(u["id"]): (u.get("tenant", "") or "") for u in self.data.get("units", [])}
 
         # 1. Aliquots in Validación Manual
         for a in self.data.get("aliquots", []):
@@ -1295,6 +1660,7 @@ class SheetsManager:
                     "date": pay_date,
                     "unit": u_str,
                     "owner": owner_map.get(u_str, "-"),
+                    "tenant": tenant_map.get(u_str, ""),
                     "concept": f"Alícuota {a.get('month')} {a.get('year')}",
                     "reference": a.get("reference") or "(Sin Referencia)",
                     "amount": round(amt, 2),
@@ -1316,6 +1682,7 @@ class SheetsManager:
                     "date": pay_date,
                     "unit": u_str,
                     "owner": owner_map.get(u_str, "-"),
+                    "tenant": tenant_map.get(u_str, ""),
                     "concept": f"{c.get('type')}: {c.get('description')}",
                     "reference": c.get("reference") or "(Sin Referencia)",
                     "amount": round(amt, 2),
@@ -1336,6 +1703,7 @@ class SheetsManager:
                     "date": b_date,
                     "unit": "Por Asignar",
                     "owner": "-",
+                    "tenant": "",
                     "concept": b.get("detail") or "Depósito / Transferencia Recibida",
                     "reference": b.get("reference") or "-",
                     "amount": round(amt, 2),
@@ -1355,6 +1723,15 @@ class SheetsManager:
                 if record_type == "resident" and r["source_type"] != "resident":
                     continue
                 elif record_type == "bank" and r["source_type"] != "bank":
+                    continue
+            if search:
+                s = str(search).strip().lower()
+                matches_owner = s in (r.get("owner") or "").lower()
+                matches_tenant = s in (r.get("tenant") or "").lower()
+                matches_unit = s in str(r.get("unit") or "").lower()
+                matches_concept = s in (r.get("concept") or "").lower()
+                matches_ref = s in str(r.get("reference") or "").lower()
+                if not (matches_owner or matches_tenant or matches_unit or matches_concept or matches_ref):
                     continue
             filtered_rows.append(r)
 
@@ -1385,7 +1762,8 @@ class SheetsManager:
             "filters": {
                 "start_date": start_date or "",
                 "end_date": end_date or "",
-                "record_type": record_type or "all"
+                "record_type": record_type or "all",
+                "search": search or ""
             }
         }
 
@@ -1434,11 +1812,38 @@ class SheetsManager:
                     
         charges_income = 0.0
         charges_count = 0
+        bank_by_ref_mc = {str(b.get("reference")).strip(): float(b.get("amount") or 0.0) for b in self.data.get("bank_statement", [])}
+        aliquot_paid_by_ref_mc = {}
+        for a in self.data.get("aliquots", []):
+            refs = [r.strip() for r in str(a.get("reference", "")).split(",") if r.strip()]
+            for r in refs:
+                amt = float(a.get("amount", 0.0) or 0.0)
+                paid = float(a.get("paid_amount", 0.0) or 0.0)
+                aliquot_paid_by_ref_mc[r] = aliquot_paid_by_ref_mc.get(r, 0.0) + (paid if paid > 0 else amt)
+
         for c in self.data.get("additional_charges", []):
-            p_date = str(c.get("payment_date", "") or "")
-            if c.get("status") == "Pagado":
-                if p_date.startswith(f"{year}-{month_num:02d}") or (not p_date and str(c.get("month", "")).lower() == month_name.lower()):
-                    charges_income += float(c.get("amount", 0.0))
+            p_date_str = str(c.get("payment_date", "") or "")
+            dates = [d.strip() for d in p_date_str.split(",") if d.strip()]
+            refs = [r.strip() for r in str(c.get("reference", "")).split(",") if r.strip()]
+            paid_amount = float(c.get("paid_amount", 0.0) or 0.0)
+            charge_amount = float(c.get("amount", 0.0) or 0.0)
+            total_paid = paid_amount if paid_amount > 0.0 else (charge_amount if c.get("status") == "Pagado" else 0.0)
+
+            if total_paid <= 0:
+                continue
+
+            if len(dates) > 1:
+                for idx, (p_date, p_ref) in enumerate(zip(dates, refs if len(refs) == len(dates) else dates)):
+                    if p_date.startswith(f"{year}-{month_num:02d}"):
+                        bank_amt = bank_by_ref_mc.get(p_ref, 0.0)
+                        al_amt = aliquot_paid_by_ref_mc.get(p_ref, 0.0)
+                        charge_part = bank_amt - al_amt if bank_amt >= al_amt and bank_amt > 0 else (total_paid / len(dates))
+                        charges_income += charge_part
+                        charges_count += 1
+            else:
+                p_date = dates[0] if dates else ""
+                if p_date.startswith(f"{year}-{month_num:02d}") or (not p_date and str(c.get("month", "")).lower() == month_name.lower() and c.get("status") == "Pagado"):
+                    charges_income += total_paid
                     charges_count += 1
 
         other_incomes_total = 0.0
@@ -1676,16 +2081,28 @@ class SheetsManager:
     def update_additional_charge(self, charge_id, amount, description, reference=None):
         for c in self.data["additional_charges"]:
             if c["id"] == charge_id:
-                c["amount"] = float(amount)
+                paid_amt = float(c.get("paid_amount", 0.0) or 0.0)
+                new_total = float(amount)
                 c["description"] = description
                 if reference is not None:
                     c["reference"] = reference
-                # Update in SQLite
+
+                if paid_amt > 0:
+                    c["initial_amount"] = new_total
+                    c["amount"] = max(0.0, new_total - paid_amt)
+                    c["status"] = "Pagado" if c["amount"] <= 0.001 else "Pendiente"
+                else:
+                    c["amount"] = new_total
+                    c["initial_amount"] = new_total
+
+                # Update in SQLite / Postgres
                 with Session(self.engine) as session:
                     db_c = session.exec(select(AdditionalCharge).where(AdditionalCharge.id == charge_id)).first()
                     if db_c:
-                        db_c.amount = float(amount)
+                        db_c.amount = c["amount"]
+                        db_c.initial_amount = c.get("initial_amount", new_total)
                         db_c.description = description
+                        db_c.status = c.get("status", db_c.status)
                         if reference is not None:
                             db_c.reference = reference
                         session.add(db_c)
@@ -1961,7 +2378,7 @@ class SheetsManager:
             print(f"Error checking late fee: {e}")
         return 0.0
 
-    def reconcile_payment(self, unit, month, year, amount, reference, payment_date, late_fee=None, recipient_override=None, reset_existing=False):
+    def reconcile_payment(self, unit, month, year, amount, reference, payment_date, late_fee=None, recipient_override=None, reset_existing=False, surplus_destination="future_aliquots"):
         amount = float(amount)
 
         # Get base amount for this unit
@@ -1996,17 +2413,21 @@ class SheetsManager:
         else:
             self.freeze_historical_info(aliquot, recipient_override)
             if reset_existing or (aliquot.get("paid_amount", 0.0) > 0 and reference and reference in str(aliquot.get("reference", ""))):
-                current_total = float(aliquot.get("amount", 0.0)) + float(aliquot.get("paid_amount", 0.0))
-                aliquot["amount"] = current_total if current_total > 0 else base_amt
+                aliquot["amount"] = base_amt
                 aliquot["paid_amount"] = 0.0
                 aliquot["late_fee"] = 0.0
                 aliquot["status"] = "Pendiente"
 
         # Check late fee
+        calc_fee = self.check_late_fee(payment_date, month, year) if payment_date else 0.0
         if late_fee is None:
-            late_fee = self.check_late_fee(payment_date, month, year)
+            late_fee = calc_fee
         else:
             late_fee = float(late_fee)
+            # If the payment was made on or before the deadline (calc_fee == 0.0),
+            # no late fee should apply to this month's aliquot, preventing accidental penalties
+            if calc_fee == 0.0:
+                late_fee = 0.0
 
         # Calculate payment breakdown
         total_due = aliquot["amount"] + late_fee
@@ -2018,172 +2439,265 @@ class SheetsManager:
         saldo_deuda = 0.0
         advance_aliquots = []
 
-        if amount < total_due:
-            # Prioritize paying base aliquot first
-            if amount <= aliquot["amount"]:
-                aliquot_paid = amount
-                rem = 0.0
-            else:
-                aliquot_paid = aliquot["amount"]
-                rem = amount - aliquot_paid
+        aliquot_due = float(aliquot.get("amount", 0.0))
+        if aliquot_due <= 0 or (aliquot.get("status") in ["Pendiente", "Validación Manual"] and aliquot_due > base_amt and amount >= base_amt):
+            aliquot_due = base_amt
 
-            if rem > 0 and late_fee > 0:
-                late_fee_paid = min(rem, late_fee)
-            else:
-                late_fee_paid = 0.0
-
+        if amount < aliquot_due:
+            # Prioritize paying base aliquot first (Abono)
+            aliquot_paid = amount
             aliquot["amount"] -= aliquot_paid
             aliquot["paid_amount"] = (aliquot.get("paid_amount") or 0.0) + aliquot_paid
-            aliquot["late_fee"] = late_fee - late_fee_paid
+            aliquot["late_fee"] = late_fee
             aliquot["status"] = "Pendiente"
             aliquot["payment_date"] = ((aliquot["payment_date"] + ", " + payment_date) if aliquot["payment_date"] and payment_date not in aliquot["payment_date"] else (payment_date or aliquot.get("payment_date", "")))
             aliquot["reference"] = ((aliquot["reference"] + ", " + reference) if aliquot["reference"] and reference not in aliquot["reference"] else (reference or aliquot.get("reference", "")))
+            saldo_deuda = aliquot["amount"] + late_fee
         else:
-            # Full payment of aliquot
-            aliquot_paid = aliquot["amount"]
-            late_fee_paid = late_fee
-
-            accum_paid = (aliquot.get("paid_amount") or 0.0) + aliquot_paid
-            aliquot["paid_amount"] = accum_paid
-            aliquot["amount"] = accum_paid
+            # Full payment of target aliquot principal
+            aliquot_paid = aliquot_due
+            aliquot["paid_amount"] = (aliquot.get("paid_amount") or 0.0) + aliquot_due
+            aliquot["amount"] = aliquot["paid_amount"]
             aliquot["status"] = "Pagado"
             aliquot["payment_date"] = payment_date
             if aliquot.get("reference") and reference and reference not in aliquot["reference"]:
                 aliquot["reference"] = aliquot["reference"] + ", " + reference
             else:
                 aliquot["reference"] = reference
-            aliquot["late_fee"] = late_fee
+            aliquot["late_fee"] = 0.0
 
-            extra_amount = amount - total_due
-            if extra_amount > 0:
-                # 1. Pay pending historical debt first
-                pending_charge = None
-                for c in self.data["additional_charges"]:
-                    if c["unit"] == str(unit) and c["status"] == "Pendiente" and any(k in c["description"].lower() or k in c["type"].lower() for k in ["deuda", "saldo deudor"]):
-                        pending_charge = c
-                        break
+            extra_amount = amount - aliquot_due
+            pending_late_fee = late_fee
 
-                if pending_charge:
-                    self.freeze_historical_info(pending_charge, recipient_override)
-                    if extra_amount >= pending_charge["amount"]:
-                        abono_deuda = pending_charge["amount"]
-                        extra_amount -= pending_charge["amount"]
-                        pending_charge["amount"] = 0.0
-                        pending_charge["paid_amount"] = (pending_charge.get("paid_amount") or 0.0) + abono_deuda
-                        pending_charge["status"] = "Pagado"
-                        pending_charge["payment_date"] = payment_date
-                        pending_charge["reference"] = reference
-                        saldo_deuda = 0.0
+            # Sub-function: apply funds to target aliquot late fee if applicable
+            def apply_target_late_fee(extra_amt):
+                nonlocal late_fee_paid
+                if pending_late_fee > 0:
+                    if extra_amt >= pending_late_fee:
+                        late_fee_paid = pending_late_fee
+                        extra_amt -= pending_late_fee
+                        rem_fee = 0.0
                     else:
-                        abono_deuda = extra_amount
-                        pending_charge["amount"] -= extra_amount
-                        pending_charge["paid_amount"] = (pending_charge.get("paid_amount") or 0.0) + abono_deuda
-                        pending_charge["payment_date"] = ((pending_charge["payment_date"] + ", " + payment_date) if pending_charge["payment_date"] else payment_date)
-                        pending_charge["reference"] = ((pending_charge["reference"] + ", " + reference) if pending_charge["reference"] else reference)
-                        saldo_deuda = pending_charge["amount"]
-                        extra_amount = 0.0
+                        late_fee_paid = extra_amt
+                        rem_fee = pending_late_fee - extra_amt
+                        extra_amt = 0.0
 
-                # 2. Pay future aliquots next
-                if extra_amount > 0:
-                    MONTHS_ORDER = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
-                    try:
-                        current_month_idx = MONTHS_ORDER.index(month.capitalize())
-                    except ValueError:
-                        current_month_idx = -1
+                    aliquot["late_fee"] = late_fee_paid
+                    fine_id = f"MULTA-{unit}-{year}-{month}"
+                    if rem_fee > 0:
+                        existing_fine = next((c for c in self.data["additional_charges"] if c["id"] == fine_id), None)
+                        if existing_fine:
+                            existing_fine["amount"] = rem_fee
+                            existing_fine["status"] = "Pendiente"
+                            existing_fine["paid_amount"] = 0.0
+                        else:
+                            fine_charge = {
+                                "id": fine_id,
+                                "unit": str(unit),
+                                "type": "Multa por Mora",
+                                "description": f"Multa por mora alícuota {month} {year}",
+                                "amount": rem_fee,
+                                "issue_date": payment_date,
+                                "status": "Pendiente",
+                                "paid_amount": 0.0,
+                                "payment_date": "",
+                                "reference": ""
+                            }
+                            self.freeze_historical_info(fine_charge, recipient_override)
+                            self.data["additional_charges"].append(fine_charge)
+                    else:
+                        for c in self.data["additional_charges"]:
+                            if c["id"] == fine_id and c["status"] == "Pendiente":
+                                c["status"] = "Pagado"
+                                c["paid_amount"] = pending_late_fee
+                                c["amount"] = pending_late_fee
+                                c["payment_date"] = payment_date
+                                c["reference"] = reference
+                                break
+                else:
+                    aliquot["late_fee"] = 0.0
+                    self.remove_aliquot_fine(unit, month, year)
+                return extra_amt
 
-                    if current_month_idx != -1:
-                        idx = current_month_idx + 1
-                        temp_year = year
-                        months_processed = 0
-                        while extra_amount > 0 and months_processed < 12:
-                            if idx >= 12:
-                                idx = 0
-                                temp_year += 1
-                            next_month = MONTHS_ORDER[idx]
+            # Sub-function: apply funds to pending debts / additional charges
+            def apply_to_pending_debts(extra_amt):
+                nonlocal abono_deuda
+                if extra_amt <= 0:
+                    return extra_amt
+                for c in self.data["additional_charges"]:
+                    if c["unit"] == str(unit) and c["status"] == "Pendiente" and float(c.get("amount", 0.0) or 0.0) > 0:
+                        self.freeze_historical_info(c, recipient_override)
+                        c_amt = float(c.get("amount", 0.0))
+                        initial_amt = float(c.get("initial_amount") or 0.0)
+                        curr_paid = float(c.get("paid_amount", 0.0) or 0.0)
+                        if initial_amt <= 0:
+                            initial_amt = c_amt + curr_paid
+                            c["initial_amount"] = initial_amt
 
-                            aliquot_base = base_amt
+                        if extra_amt >= c_amt:
+                            abono_val = c_amt
+                            extra_amt -= c_amt
+                        else:
+                            abono_val = extra_amt
+                            extra_amt = 0.0
 
-                            future_aliquot = None
-                            for a in self.data["aliquots"]:
-                                if a["unit"] == str(unit) and a["month"].lower() == next_month.lower() and int(a["year"]) == temp_year:
-                                    future_aliquot = a
-                                    break
+                        abono_deuda += abono_val
+                        abonos = self.get_charge_abonos(c)
+                        abonos.append({
+                            "date": payment_date,
+                            "reference": reference,
+                            "amount": round(abono_val, 2),
+                            "status": "Pagado Total" if (c_amt - abono_val <= 0.001) else "Abono Parcial"
+                        })
+                        c["abonos_history"] = json.dumps(abonos)
+                        total_paid = sum(float(a.get("amount", 0.0)) for a in abonos)
+                        c["paid_amount"] = total_paid
+                        saldo = max(0.0, round(initial_amt - total_paid, 2))
+                        c["amount"] = saldo
+                        if saldo <= 0.001:
+                            c["status"] = "Pagado"
+                            c["amount"] = 0.0
+                        else:
+                            c["status"] = "Pendiente"
+                        c["payment_date"] = ", ".join(str(a.get("date", "")) for a in abonos if a.get("date"))
+                        c["reference"] = ", ".join(str(a.get("reference", "")) for a in abonos if a.get("reference"))
+                        if extra_amt <= 0:
+                            break
+                return extra_amt
 
-                            if future_aliquot:
-                                if future_aliquot["status"] == "Pagado":
-                                    idx += 1
-                                    months_processed += 1
-                                    continue
-                                due_amt = future_aliquot["amount"]
-                            else:
-                                due_amt = aliquot_base
+            # Sub-function: apply funds to future aliquots
+            def apply_to_future_aliquots(extra_amt, allow_partial=True):
+                nonlocal advance_aliquots
+                if extra_amt <= 0:
+                    return extra_amt
+                MONTHS_ORDER = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+                try:
+                    current_month_idx = MONTHS_ORDER.index(month.capitalize())
+                except ValueError:
+                    current_month_idx = -1
 
-                            if extra_amount >= due_amt:
-                                extra_amount -= due_amt
-                                if future_aliquot:
-                                    future_aliquot["paid_amount"] = (future_aliquot.get("paid_amount") or 0.0) + due_amt
-                                    future_aliquot["status"] = "Pagado"
-                                    future_aliquot["payment_date"] = payment_date
-                                    future_aliquot["reference"] = reference
-                                    self.freeze_historical_info(future_aliquot, recipient_override)
-                                else:
-                                    future_aliquot = {
-                                        "id": f"{unit}-{temp_year}-{next_month}",
-                                        "unit": str(unit),
-                                        "month": next_month,
-                                        "year": temp_year,
-                                        "amount": aliquot_base,
-                                        "paid_amount": due_amt,
-                                        "late_fee": 0.0,
-                                        "payment_date": payment_date,
-                                        "reference": reference,
-                                        "status": "Pagado"
-                                    }
-                                    self.freeze_historical_info(future_aliquot, recipient_override)
-                                    self.data["aliquots"].append(future_aliquot)
-                                advance_aliquots.append({
-                                    "month": next_month,
-                                    "year": temp_year,
-                                    "amount": due_amt,
-                                    "status": "Pagado"
-                                })
-                            else:
-                                # Partial payment of future aliquot
-                                if future_aliquot:
-                                    future_aliquot["amount"] -= extra_amount
-                                    future_aliquot["paid_amount"] = (future_aliquot.get("paid_amount") or 0.0) + extra_amount
-                                    future_aliquot["payment_date"] = ((future_aliquot["payment_date"] + ", " + payment_date) if future_aliquot["payment_date"] else payment_date)
-                                    future_aliquot["reference"] = ((future_aliquot["reference"] + ", " + reference) if future_aliquot["reference"] else reference)
-                                    self.freeze_historical_info(future_aliquot, recipient_override)
-                                else:
-                                    future_aliquot = {
-                                        "id": f"{unit}-{temp_year}-{next_month}",
-                                        "unit": str(unit),
-                                        "month": next_month,
-                                        "year": temp_year,
-                                        "amount": aliquot_base - extra_amount,
-                                        "paid_amount": extra_amount,
-                                        "late_fee": 0.0,
-                                        "payment_date": payment_date,
-                                        "reference": reference,
-                                        "status": "Pendiente"
-                                    }
-                                    self.freeze_historical_info(future_aliquot, recipient_override)
-                                    self.data["aliquots"].append(future_aliquot)
-                                advance_aliquots.append({
-                                    "month": next_month,
-                                    "year": temp_year,
-                                    "amount": extra_amount,
-                                    "status": "Abono"
-                                })
-                                extra_amount = 0.0
+                if current_month_idx == -1:
+                    return extra_amt
 
+                idx = current_month_idx + 1
+                temp_year = int(year)
+                months_processed = 0
+
+                while extra_amt > 0 and months_processed < 12:
+                    if idx >= 12:
+                        idx = 0
+                        temp_year += 1
+                    next_month = MONTHS_ORDER[idx]
+                    aliquot_base = base_amt
+
+                    future_aliquot = None
+                    for a in self.data["aliquots"]:
+                        if a["unit"] == str(unit) and a["month"].lower() == next_month.lower() and int(a["year"]) == temp_year:
+                            future_aliquot = a
+                            break
+
+                    if future_aliquot:
+                        if future_aliquot["status"] == "Pagado":
                             idx += 1
                             months_processed += 1
+                            continue
+                        due_amt = float(future_aliquot.get("amount", 0.0))
+                    else:
+                        due_amt = aliquot_base
 
-                # 3. Leftover is general credit
-                if extra_amount > 0:
-                    pago_extra = extra_amount
+                    if due_amt <= 0:
+                        due_amt = aliquot_base
+
+                    if extra_amt >= due_amt and due_amt > 0:
+                        extra_amt -= due_amt
+                        if future_aliquot:
+                            future_aliquot["paid_amount"] = (future_aliquot.get("paid_amount") or 0.0) + due_amt
+                            future_aliquot["amount"] = due_amt
+                            future_aliquot["status"] = "Pagado"
+                            future_aliquot["payment_date"] = payment_date
+                            future_aliquot["reference"] = reference
+                            self.freeze_historical_info(future_aliquot, recipient_override)
+                        else:
+                            future_aliquot = {
+                                "id": f"{unit}-{temp_year}-{next_month}",
+                                "unit": str(unit),
+                                "month": next_month,
+                                "year": temp_year,
+                                "amount": aliquot_base,
+                                "paid_amount": due_amt,
+                                "late_fee": 0.0,
+                                "payment_date": payment_date,
+                                "reference": reference,
+                                "status": "Pagado"
+                            }
+                            self.freeze_historical_info(future_aliquot, recipient_override)
+                            self.data["aliquots"].append(future_aliquot)
+                        advance_aliquots.append({
+                            "month": next_month,
+                            "year": temp_year,
+                            "amount": due_amt,
+                            "status": "Pagado"
+                        })
+                        idx += 1
+                        months_processed += 1
+                    else:
+                        # Partial coverage of next aliquot if allowed (no pending debts absorbed the remainder)
+                        if extra_amt > 0 and allow_partial and surplus_destination == "future_aliquots":
+                            if future_aliquot:
+                                future_aliquot["paid_amount"] = (future_aliquot.get("paid_amount") or 0.0) + extra_amt
+                                future_aliquot["amount"] = due_amt - extra_amt
+                                future_aliquot["status"] = "Pendiente"
+                                future_aliquot["payment_date"] = payment_date
+                                future_aliquot["reference"] = reference
+                                self.freeze_historical_info(future_aliquot, recipient_override)
+                            else:
+                                future_aliquot = {
+                                    "id": f"{unit}-{temp_year}-{next_month}",
+                                    "unit": str(unit),
+                                    "month": next_month,
+                                    "year": temp_year,
+                                    "amount": due_amt - extra_amt,
+                                    "paid_amount": extra_amt,
+                                    "late_fee": 0.0,
+                                    "payment_date": payment_date,
+                                    "reference": reference,
+                                    "status": "Pendiente"
+                                }
+                                self.freeze_historical_info(future_aliquot, recipient_override)
+                                self.data["aliquots"].append(future_aliquot)
+                            advance_aliquots.append({
+                                "month": next_month,
+                                "year": temp_year,
+                                "amount": extra_amt,
+                                "status": "Abono Adelantado"
+                            })
+                            extra_amt = 0.0
+                        break
+                return extra_amt
+
+            # Execution order determined by surplus_destination
+            if surplus_destination == "future_aliquots":
+                # 1. Prioritize complete future aliquots (without late fee)
+                extra_amount = apply_to_future_aliquots(extra_amount, allow_partial=False)
+                # 2. If remaining balance doesn't cover a full aliquot, pay pending debts if any
+                extra_amount = apply_to_pending_debts(extra_amount)
+                # 3. If no pending debts absorbed it, apply remaining balance to next month
+                extra_amount = apply_to_future_aliquots(extra_amount, allow_partial=True)
+                # 4. Finally apply to target late fee if any
+                extra_amount = apply_target_late_fee(extra_amount)
+            else:  # "debt" explicitly selected
+                extra_amount = apply_to_pending_debts(extra_amount)
+                extra_amount = apply_to_future_aliquots(extra_amount, allow_partial=False)
+                extra_amount = apply_target_late_fee(extra_amount)
+
+            # Leftover is general credit
+            if extra_amount > 0:
+                pago_extra = extra_amount
+
+            # Calculate remaining pending debt of this unit
+            for c in self.data["additional_charges"]:
+                if c["unit"] == str(unit) and c["status"] == "Pendiente":
+                    saldo_deuda += float(c.get("amount", 0.0) or 0.0)
 
         # Mark bank statement transaction as reconciled
         for b in self.data["bank_statement"]:
@@ -2219,41 +2733,74 @@ class SheetsManager:
         saldo_deuda = 0.0
         is_fully_paid = True
 
+        initial_amt = float(charge.get("initial_amount") or 0.0)
+        curr_amt = float(charge.get("amount", 0.0) or 0.0)
+        curr_paid = float(charge.get("paid_amount", 0.0) or 0.0)
+        if initial_amt <= 0:
+            initial_amt = curr_amt + curr_paid
+            charge["initial_amount"] = initial_amt
+
+        if amount is None and reference:
+            ref_clean = str(reference).strip().lower()
+            for b in self.data.get("bank_statement", []):
+                if str(b.get("reference", "")).strip().lower() == ref_clean:
+                    b_val = float(b.get("amount", 0.0) or 0.0)
+                    if b_val > 0:
+                        amount = b_val
+                        break
+
         if amount is not None:
             amount = float(amount)
-            if amount < charge["amount"]:
+            if amount < curr_amt:
                 abono_deuda = amount
-                charge["amount"] -= amount
-                charge["paid_amount"] = (charge.get("paid_amount") or 0.0) + abono_deuda
-                charge["payment_date"] = ((charge["payment_date"] + ", " + payment_date) if charge["payment_date"] else payment_date)
-                charge["reference"] = ((charge["reference"] + ", " + reference) if charge["reference"] else reference)
-                saldo_deuda = charge["amount"]
-                is_fully_paid = False
+                pago_extra = 0.0
             else:
-                abono_deuda = charge["amount"]
-                pago_extra = amount - charge["amount"]
-                charge["amount"] = 0.0
-                charge["paid_amount"] = (charge.get("paid_amount") or 0.0) + abono_deuda
-                charge["status"] = "Pagado"
-                charge["payment_date"] = payment_date
-                charge["reference"] = reference
-                saldo_deuda = 0.0
-                is_fully_paid = True
+                abono_deuda = curr_amt
+                pago_extra = amount - curr_amt
         else:
-            abono_deuda = charge["amount"]
-            charge["amount"] = 0.0
-            charge["paid_amount"] = (charge.get("paid_amount") or 0.0) + abono_deuda
+            abono_deuda = curr_amt
+            pago_extra = 0.0
+
+        abonos = self.get_charge_abonos(charge)
+        clean_ref = str(reference or "").strip()
+        # Avoid duplicate only if exact same non-empty reference, date and amount were already recorded
+        already_exists = bool(clean_ref) and any(
+            str(a.get("reference", "")).strip().lower() == clean_ref.lower()
+            and a.get("date") == payment_date
+            and abs(float(a.get("amount", 0.0)) - round(abono_deuda, 2)) < 0.01
+            for a in abonos
+        )
+        if not already_exists and abono_deuda > 0:
+            abonos.append({
+                "date": payment_date,
+                "reference": clean_ref,
+                "amount": round(abono_deuda, 2),
+                "status": "Pagado Total" if (curr_amt - abono_deuda <= 0.001) else "Abono Parcial"
+            })
+
+        charge["abonos_history"] = json.dumps(abonos)
+        total_paid = sum(float(a.get("amount", 0.0)) for a in abonos)
+        charge["paid_amount"] = total_paid
+        saldo_deuda = max(0.0, round(initial_amt - total_paid, 2))
+        charge["amount"] = saldo_deuda
+
+        if saldo_deuda <= 0.001:
             charge["status"] = "Pagado"
-            charge["payment_date"] = payment_date
-            charge["reference"] = reference
-            saldo_deuda = 0.0
+            charge["amount"] = 0.0
             is_fully_paid = True
+        else:
+            charge["status"] = "Pendiente"
+            is_fully_paid = False
+
+        charge["payment_date"] = ", ".join(str(a.get("date", "")) for a in abonos if a.get("date"))
+        charge["reference"] = ", ".join(str(a.get("reference", "")) for a in abonos if a.get("reference"))
 
         # Mark bank statement transaction as reconciled
-        for b in self.data["bank_statement"]:
-            if b["reference"] == reference and not b["reconciled"]:
-                b["reconciled"] = True
-                break
+        if clean_ref:
+            for b in self.data["bank_statement"]:
+                if str(b.get("reference", "")).strip().lower() == clean_ref.lower() and not b["reconciled"]:
+                    b["reconciled"] = True
+                    break
 
         self.sync()
         return {
@@ -2452,22 +2999,7 @@ class SheetsManager:
                     sm=self
                 )
 
-                try:
-                    NotificationManager.send_receipt_notifications(
-                        self,
-                        unit_id=a["unit"],
-                        receipt_pdf_path=dest_pdf,
-                        receipt_no=receipt_no,
-                        resident_name=resident_name,
-                        concept=concept,
-                        amount=a["amount"] + a["late_fee"],
-                        payment_date=a["payment_date"],
-                        reference=a["reference"]
-                    )
-                except Exception as e:
-                    print(f"Error sending automatic aliquot notification: {e}")
-
-            # Generate PDFs and send notifications for matched charges
+            # Generate PDFs for matched charges (notifications sent only after user confirmation)
             for c in matched_charges:
                 receipt_no = f"REC-AC-{c['id']}"
                 resident_name = self.get_receipt_recipient_name(c["unit"])
@@ -2487,24 +3019,9 @@ class SheetsManager:
                     sm=self
                 )
 
-                try:
-                    NotificationManager.send_receipt_notifications(
-                        self,
-                        unit_id=c["unit"],
-                        receipt_pdf_path=dest_pdf,
-                        receipt_no=receipt_no,
-                        resident_name=resident_name,
-                        concept=concept,
-                        amount=c["amount"],
-                        payment_date=c["payment_date"],
-                        reference=c["reference"]
-                    )
-                except Exception as e:
-                    print(f"Error sending automatic charge notification: {e}")
-
         return len(matched_aliquots), len(matched_charges)
 
-    def add_or_update_unit(self, unit_id, owner, phone1="", email1="", tenant="", phone2="", email2="", aliquot_base=None, cedula_owner="", cedula_tenant="", receipt_recipient_type="general"):
+    def add_or_update_unit(self, unit_id, owner, phone1="", email1="", tenant="", phone2="", email2="", aliquot_base=None, cedula_owner="", cedula_tenant="", receipt_recipient_type="general", building_id="TORRE-6", floor=1, aliquot_percentage=0.0):
         if aliquot_base is None:
             aliquot_base = float(self.config.get("default_aliquot_base", 70.0))
         else:
@@ -2514,6 +3031,9 @@ class SheetsManager:
             if u["id"] == str(unit_id):
                 unit = u
                 break
+
+        if not building_id:
+            building_id = "TORRE-6"
 
         if unit:
             unit["owner"] = owner
@@ -2526,9 +3046,15 @@ class SheetsManager:
             unit["email2"] = email2
             unit["aliquot_base"] = float(aliquot_base)
             unit["receipt_recipient_type"] = receipt_recipient_type
+            unit["building_id"] = building_id
+            unit["floor"] = int(floor or 1)
+            unit["aliquot_percentage"] = float(aliquot_percentage or 0.0)
         else:
             unit = {
                 "id": str(unit_id),
+                "building_id": building_id,
+                "floor": int(floor or 1),
+                "aliquot_percentage": float(aliquot_percentage or 0.0),
                 "owner": owner,
                 "cedula_owner": cedula_owner,
                 "phone1": phone1,
@@ -2586,7 +3112,7 @@ class SheetsManager:
 
         return False
 
-    def update_settings(self, spreadsheet_id=None, google_credentials_json=None, use_google_sheets=None, late_fee_day=None, late_fee_amount=None, initial_bank_balance=None, default_aliquot_base=None, smtp_host=None, smtp_port=None, smtp_user=None, smtp_password=None, smtp_from=None, twilio_sid=None, twilio_token=None, twilio_whatsapp_from=None, whatsapp_provider=None, meta_wa_token=None, meta_wa_phone_number_id=None, meta_wa_verify_token=None, meta_wa_business_account_id=None, directive_president=None, directive_treasurer=None, condo_name=None, condo_address=None, condo_ruc=None, exonerate_directiva=None, receipt_recipient_type=None, app_mode=None, db_type=None, db_host=None, db_port=None, db_user=None, db_password=None, db_name=None, db_custom_url=None):
+    def update_settings(self, spreadsheet_id=None, google_credentials_json=None, use_google_sheets=None, late_fee_day=None, late_fee_amount=None, initial_bank_balance=None, default_aliquot_base=None, reserve_fund_percentage=None, smtp_host=None, smtp_port=None, smtp_user=None, smtp_password=None, smtp_from=None, twilio_sid=None, twilio_token=None, twilio_whatsapp_from=None, whatsapp_provider=None, meta_wa_token=None, meta_wa_phone_number_id=None, meta_wa_verify_token=None, meta_wa_business_account_id=None, directive_president=None, directive_treasurer=None, condo_name=None, condo_address=None, condo_ruc=None, exonerate_directiva=None, receipt_recipient_type=None, app_mode=None, db_type=None, db_host=None, db_port=None, db_user=None, db_password=None, db_name=None, db_custom_url=None):
         if spreadsheet_id is not None:
             self.config["spreadsheet_id"] = spreadsheet_id
         if google_credentials_json is not None and google_credentials_json != "******":
@@ -2599,6 +3125,8 @@ class SheetsManager:
             self.config["late_fee_amount"] = float(late_fee_amount)
         if initial_bank_balance is not None:
             self.config["initial_bank_balance"] = float(initial_bank_balance)
+        if reserve_fund_percentage is not None:
+            self.config["reserve_fund_percentage"] = float(reserve_fund_percentage)
         if default_aliquot_base is not None:
             self.config["default_aliquot_base"] = float(default_aliquot_base)
             for u in self.data.get("units", []):
@@ -2702,6 +3230,84 @@ class SheetsManager:
             "description": description,
             "notes": notes
         })
+
+    def add_petty_cash_transaction(self, date: str, type: str, amount: float, category: str = "Varios", concept: str = "", voucher_no: str = "", responsible: str = "Administración"):
+        tx = {
+            "date": str(date).strip(),
+            "type": str(type).strip(),
+            "amount": float(amount),
+            "category": str(category).strip() or "Varios",
+            "concept": str(concept).strip(),
+            "voucher_no": str(voucher_no).strip(),
+            "responsible": str(responsible).strip() or "Administración",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        }
+        self.data["petty_cash_transactions"].append(tx)
+        self.save_local_db()
+        return tx
+
+    def delete_petty_cash_transaction(self, tx_id: int):
+        target = None
+        for p in self.data.get("petty_cash_transactions", []):
+            if p.get("id") == tx_id:
+                target = p
+                break
+        if not target:
+            return False
+
+        self.data["petty_cash_transactions"] = [p for p in self.data["petty_cash_transactions"] if p.get("id") != tx_id]
+        if getattr(self, "engine", None):
+            try:
+                with Session(self.engine) as session:
+                    db_p = session.get(PettyCashTransaction, tx_id)
+                    if db_p:
+                        session.delete(db_p)
+                        session.commit()
+            except Exception as e:
+                print(f"[DB Error] Error deleting petty cash tx: {e}")
+        return True
+
+    def get_petty_cash_list(self):
+        txs = list(self.data.get("petty_cash_transactions", []))
+        txs.sort(key=lambda x: str(x.get("date", "")), reverse=True)
+        return txs
+
+    def get_treasury_summary(self):
+        summary = self.get_summary()
+        total_bank_bal = summary.get("net_balance", 0.0)
+
+        reserve_pct = float(self.config.get("reserve_fund_percentage", 5.0))
+        initial_reserve = 0.0
+        if self.data.get("initial_balances") and self.data["initial_balances"].get("initial_reserve_fund") is not None:
+            initial_reserve = float(self.data["initial_balances"]["initial_reserve_fund"])
+        else:
+            initial_reserve = float(self.config.get("initial_reserve_fund", 0.0))
+
+        # Aliquots revenue collected that legally feeds the reserve fund
+        aliquots_collected = 0.0
+        for a in self.data.get("aliquots", []):
+            if a.get("status") == "Pagado":
+                aliquots_collected += float(a.get("paid_amount", 0.0) or a.get("amount", 0.0))
+            elif float(a.get("paid_amount", 0.0) or 0.0) > 0:
+                aliquots_collected += float(a.get("paid_amount", 0.0))
+
+        reserve_from_aliquots = aliquots_collected * (reserve_pct / 100.0)
+        total_reserve = round(initial_reserve + reserve_from_aliquots, 2)
+        operating_fund = round(total_bank_bal - total_reserve, 2)
+
+        petty_txs = self.data.get("petty_cash_transactions", [])
+        petty_in = sum(float(p.get("amount", 0.0)) for p in petty_txs if p.get("type") == "Ingreso")
+        petty_out = sum(float(p.get("amount", 0.0)) for p in petty_txs if p.get("type") == "Egreso")
+        petty_cash_bal = round(petty_in - petty_out, 2)
+
+        return {
+            "total_bank_balance": total_bank_bal,
+            "operating_fund": operating_fund,
+            "reserve_fund": total_reserve,
+            "petty_cash_balance": petty_cash_bal,
+            "reserve_percentage": reserve_pct,
+            "currency": self.config.get("currency", "$")
+        }
 
     def emit_aliquots_bulk(self, month, year):
         month = str(month).strip().capitalize()
@@ -2810,6 +3416,19 @@ class SheetsManager:
         self.sync()
         return al_dict
 
+    def remove_aliquot_fine(self, unit_id, month, year):
+        """Removes any late fee charge MULTA-{unit}-{year}-{month} from memory and SQLite."""
+        fine_id = f"MULTA-{unit_id}-{year}-{month}"
+        self.data["additional_charges"] = [
+            c for c in self.data.get("additional_charges", [])
+            if c.get("id") != fine_id
+        ]
+        with Session(self.engine) as session:
+            db_fine = session.exec(select(AdditionalCharge).where(AdditionalCharge.id == fine_id)).first()
+            if db_fine:
+                session.delete(db_fine)
+                session.commit()
+
     def undo_payment(self, item_id, item_type):
         if item_type == "aliquot":
             # Find aliquot
@@ -2839,6 +3458,9 @@ class SheetsManager:
             aliquot["reference"] = ""
             aliquot["late_fee"] = 0.0
 
+            # Remove any fine charge created during reconciliation of this aliquot
+            self.remove_aliquot_fine(unit_id, aliquot.get("month"), aliquot.get("year"))
+
             # Unreconcile bank statement transaction
             if ref:
                 for b in self.data["bank_statement"]:
@@ -2860,28 +3482,47 @@ class SheetsManager:
                         a["payment_date"] = ""
                         a["reference"] = ""
                         a["late_fee"] = 0.0
+                        self.remove_aliquot_fine(unit_id, a.get("month"), a.get("year"))
 
                 # Look for any additional charge that was paid or partially paid using this reference
                 for c in self.data["additional_charges"]:
-                    if c["unit"] == unit_id and ref in c.get("reference", ""):
-                        # Find matched bank statement transaction to calculate original surplus
-                        tx_amt = base_amt
-                        for b in self.data["bank_statement"]:
-                            if b["reference"] == ref:
-                                tx_amt = b["amount"]
-                                break
-                        # Surplus was calculated as: total payment - (base_amt + late_fee)
-                        # We don't have the original late fee since it's now reset, but we can look it up in receipt if needed.
-                        # However, a simpler/safer way: if the surplus was added to this charge, we can subtract it or reconstruct it.
-                        # Wait, let's subtract the surplus from the bank transaction!
-                        # The amount that was applied as abono was: tx_amt - base_amt. Let's use this approximation!
-                        surplus = tx_amt - base_amt
-                        if surplus > 0:
-                            c["amount"] += surplus
-                            c["paid_amount"] = max(0.0, (c.get("paid_amount") or 0.0) - surplus)
+                    c_refs = [r.strip() for r in str(c.get("reference", "")).split(",") if r.strip()]
+                    abonos = self.get_charge_abonos(c)
+                    has_ref_in_abonos = any(str(ab.get("reference", "")).strip() == ref for ab in abonos)
+                    if c["unit"] == unit_id and (ref in c_refs or has_ref_in_abonos):
+                        init_amt = float(c.get("initial_amount") or 0.0)
+                        curr_amt = float(c.get("amount") or 0.0)
+                        paid_amt = float(c.get("paid_amount") or 0.0)
+                        if abonos:
+                            if init_amt <= 0:
+                                init_amt = curr_amt + sum(float(ab.get("amount", 0.0)) for ab in abonos)
+                            remaining_abonos = [ab for ab in abonos if str(ab.get("reference", "")).strip() != ref]
+                            new_paid = round(sum(float(ab.get("amount", 0.0)) for ab in remaining_abonos), 2)
+                            c["paid_amount"] = new_paid
+                            c["amount"] = max(0.0, round(init_amt - new_paid, 2))
+                            c["abonos_history"] = json.dumps(remaining_abonos) if remaining_abonos else ""
+                            c["abonos"] = remaining_abonos
+                            c["status"] = "Pagado" if (c["amount"] <= 0.001 and new_paid > 0) else "Pendiente"
+                            c["payment_date"] = ", ".join(str(ab.get("date", "")) for ab in remaining_abonos if ab.get("date"))
+                            c["reference"] = ", ".join(str(ab.get("reference", "")) for ab in remaining_abonos if ab.get("reference"))
+                        else:
+                            # Legacy fallback without abonos_history: restore safely without exceeding initial_amount
+                            tx_amt = base_amt
+                            for b in self.data["bank_statement"]:
+                                if b["reference"] == ref:
+                                    tx_amt = float(b["amount"])
+                                    break
+                            surplus = max(0.0, tx_amt - base_amt)
+                            revert_amt = min(paid_amt, surplus) if paid_amt > 0 else surplus
+                            if init_amt > 0:
+                                c["amount"] = min(init_amt, round(curr_amt + revert_amt, 2))
+                            elif revert_amt > 0:
+                                c["amount"] = round(curr_amt + revert_amt, 2)
+                            c["paid_amount"] = max(0.0, round(paid_amt - revert_amt, 2))
                             c["status"] = "Pendiente"
-                            c["reference"] = c["reference"].replace(ref, "").strip(", ")
-                            c["payment_date"] = ""
+                            c["reference"] = ", ".join(r for r in c_refs if r != ref)
+                            if not c["reference"]:
+                                c["payment_date"] = ""
 
             # Delete physical receipt image if any
             comprobante_url = aliquot.get("comprobante_url", "")
@@ -2915,22 +3556,58 @@ class SheetsManager:
             if not charge:
                 return False
 
-            ref = charge.get("reference", "")
+            raw_ref = str(charge.get("reference", "") or "")
+            abonos = self.get_charge_abonos(charge)
+            refs = {r.strip() for r in raw_ref.split(",") if r.strip()}
+            for ab in abonos:
+                ab_ref = str(ab.get("reference", "") or "").strip()
+                if ab_ref:
+                    refs.add(ab_ref)
 
-            # Restores charge properties
-            tx_amt = 0.0
-            if ref:
-                for b in self.data["bank_statement"]:
-                    if b["reference"] == ref:
-                        tx_amt = b["amount"]
-                        b["reconciled"] = False
-                        break
-            if tx_amt > 0:
-                charge["amount"] += tx_amt
+            # Restore original charge amount accurately (never add full bank tx amount)
+            init_amt = float(charge.get("initial_amount") or 0.0)
+            paid_amt = float(charge.get("paid_amount") or 0.0)
+            curr_amt = float(charge.get("amount") or 0.0)
+            abonos_total = sum(float(ab.get("amount", 0.0)) for ab in abonos)
+
+            if init_amt > 0:
+                restored_amt = init_amt
+            elif charge.get("status") == "Pagado":
+                if curr_amt > 0 and abs(curr_amt - paid_amt) < 0.01:
+                    restored_amt = curr_amt
+                else:
+                    restored_amt = paid_amt if paid_amt > 0 else (abonos_total if abonos_total > 0 else curr_amt)
+            else:
+                effective_paid = paid_amt if paid_amt > 0 else abonos_total
+                restored_amt = curr_amt + effective_paid
+
+            charge["amount"] = round(restored_amt, 2)
             charge["paid_amount"] = 0.0
             charge["status"] = "Pendiente"
             charge["payment_date"] = ""
             charge["reference"] = ""
+            charge["abonos_history"] = ""
+            charge["abonos"] = []
+
+            # Unreconcile bank transactions only if no other active obligation references them
+            if refs:
+                still_used_refs = set()
+                for a in self.data.get("aliquots", []):
+                    for r in str(a.get("reference", "") or "").split(","):
+                        if r.strip():
+                            still_used_refs.add(r.strip())
+                for c in self.data.get("additional_charges", []):
+                    if c.get("id") != item_id:
+                        for r in str(c.get("reference", "") or "").split(","):
+                            if r.strip():
+                                still_used_refs.add(r.strip())
+
+                for r in refs:
+                    if r not in still_used_refs:
+                        for b in self.data["bank_statement"]:
+                            if b.get("reference") == r:
+                                b["reconciled"] = False
+                                break
 
             # Delete physical receipt image if any
             comprobante_url = charge.get("comprobante_url", "")
@@ -2992,3 +3669,94 @@ class SheetsManager:
         self.data["board_members"].remove(member)
         self.sync()
         return True
+
+    def record_audit_event(
+        self,
+        action: str,
+        resource_type: str,
+        resource_id: str = "",
+        user_id: str = "system",
+        user_role: str = "admin",
+        ip_address: str = "",
+        details: str = "",
+        before_state: any = None,
+        after_state: any = None
+    ):
+        """
+        Records an immutable audit event in audit_logs and synchronizes to DB.
+        """
+        def _serialize(obj):
+            if obj is None:
+                return ""
+            if isinstance(obj, str):
+                return obj
+            try:
+                return json.dumps(obj, ensure_ascii=False)
+            except Exception:
+                return str(obj)
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = {
+            "timestamp": now_str,
+            "user_id": str(user_id or "system"),
+            "user_role": str(user_role or "admin"),
+            "action": str(action).upper(),
+            "resource_type": str(resource_type).lower(),
+            "resource_id": str(resource_id or ""),
+            "ip_address": str(ip_address or ""),
+            "details": str(details or ""),
+            "before_state": _serialize(before_state),
+            "after_state": _serialize(after_state)
+        }
+        if "audit_logs" not in self.data:
+            self.data["audit_logs"] = []
+        self.data["audit_logs"].append(entry)
+        self.save_local_db()
+        return entry
+
+    def get_audit_logs(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        action: str = None,
+        resource_type: str = None,
+        user_id: str = None,
+        search: str = None
+    ):
+        """
+        Returns filtered audit logs ordered from newest to oldest.
+        """
+        logs = list(self.data.get("audit_logs", []))
+        logs.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+
+        if action:
+            act_clean = action.strip().upper()
+            logs = [entry for entry in logs if str(entry.get("action", "")).upper() == act_clean]
+
+        if resource_type:
+            res_clean = resource_type.strip().lower()
+            logs = [entry for entry in logs if str(entry.get("resource_type", "")).lower() == res_clean]
+
+        if user_id:
+            uid_clean = user_id.strip().lower()
+            logs = [entry for entry in logs if uid_clean in str(entry.get("user_id", "")).lower()]
+
+        if search:
+            s_clean = search.strip().lower()
+            logs = [
+                entry for entry in logs
+                if s_clean in str(entry.get("details", "")).lower()
+                or s_clean in str(entry.get("resource_id", "")).lower()
+                or s_clean in str(entry.get("user_id", "")).lower()
+                or s_clean in str(entry.get("action", "")).lower()
+            ]
+
+        total = len(logs)
+        paginated = logs[offset:offset + limit] if limit > 0 else logs
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "logs": paginated
+        }
+

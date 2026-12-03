@@ -5,6 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CondoManager - Administración de Condominios</title>
     <meta name="description" content="Sistema premium para la administración de edificios, control de alícuotas, gastos, conciliación bancaria y procesamiento de comprobantes.">
+    <!-- Progressive Web App (PWA) -->
+    <link rel="manifest" href="/static/manifest.json">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="CondoManager">
+    <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -14,21 +21,25 @@
     <!-- Chart.js -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <!-- CSS File -->
-    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/styles.css?v=3.9">
 </head>
 <body>
     <div class="app-container">
-        <!-- Top Horizontal Navigation -->
-        <nav class="top-nav">
-            <div class="nav-brand">
-                <div class="logo-icon"><i data-lucide="building-2"></i></div>
-                <div class="logo-text">
-                    <h2>CondoManager</h2>
-                    <span>Panel Administrativo</span>
+        <!-- Left Sidebar Navigation (Mirion-inspired Clean Layout) -->
+        <div class="nav-drawer-backdrop" id="nav-drawer-backdrop" onclick="toggleNavDrawer(false)"></div>
+        <nav class="top-nav" id="sidebar-nav">
+            <div class="nav-top-bar">
+                <div class="nav-brand">
+                    <div class="logo-icon"><i data-lucide="building-2"></i></div>
+                    <div class="logo-text">
+                        <h2>CondoManager</h2>
+                        <span>Panel Administrativo</span>
+                    </div>
                 </div>
+                <button type="button" class="nav-drawer-close" onclick="toggleNavDrawer(false)" aria-label="Cerrar"><i data-lucide="x"></i></button>
             </div>
-            
-            <ul class="nav-menu">
+
+            <ul class="nav-menu" id="main-nav-menu">
                 <li class="nav-menu-item nav-item active" data-tab="resumen" id="nav-resumen">
                     <i data-lucide="layout-dashboard"></i>
                     <span>Resumen</span>
@@ -49,11 +60,19 @@
                             <i data-lucide="home"></i>
                             <span>Departamentos</span>
                         </li>
+                        <li class="nav-item" data-tab="edificios" id="nav-edificios">
+                            <i data-lucide="building"></i>
+                            <span>Edificios y Torres</span>
+                        </li>
                         <li class="nav-item" data-tab="deudores" id="nav-deudores">
                             <i data-lucide="users-round"></i>
                             <span>Deudores y Extras</span>
                         </li>
                     </ul>
+                </li>
+                <li class="nav-menu-item nav-item" data-tab="areas-comunales" id="nav-areas-comunales">
+                    <i data-lucide="calendar-days"></i>
+                    <span>Áreas Comunales</span>
                 </li>
                 <li class="nav-menu-item has-submenu" id="submenu-finanzas">
                     <div class="submenu-trigger">
@@ -96,6 +115,10 @@
                             <i data-lucide="user-cog"></i>
                             <span>Administradores</span>
                         </li>
+                        <li class="nav-item" data-tab="audit" id="nav-audit">
+                            <i data-lucide="shield-check"></i>
+                            <span>Auditoría y Seguridad</span>
+                        </li>
                         <li class="nav-item" data-tab="config" id="nav-config">
                             <i data-lucide="settings-2"></i>
                             <span>Configuración</span>
@@ -104,36 +127,56 @@
                 </li>
             </ul>
 
-            <div class="nav-right">
-                <div class="connection-status offline" id="connection-status-widget">
-                    <span class="status-dot"></span>
-                    <span class="status-text">Base Local (Simulada)</span>
-                </div>
-                <div class="user-profile" style="position: relative; cursor: pointer;" onclick="toggleProfileDropdown(event)">
-                    <div class="profile-info">
-                        <p class="profile-name" id="user-display-name">Administración El Mirador</p>
-                        <p class="profile-role" id="user-display-role">Super Administrador</p>
-                    </div>
-                    <div class="profile-avatar"><i data-lucide="user"></i></div>
-                    <div class="profile-dropdown" id="profile-dropdown" style="display:none; position: absolute; top: 50px; right: 0; background: #1e293b; border: 1px solid var(--border-glass); border-radius: 8px; box-shadow: var(--shadow-premium); z-index: 1000; padding: 8px; min-width: 140px;">
-                        <button class="btn btn-secondary-sm btn-block" onclick="logoutUser()" style="width:100%; display:flex; align-items:center; gap:8px; background:transparent; border:none; color:#f8fafc; text-align:left; font-size:0.85rem; padding:8px 12px; cursor:pointer; border-radius:4px;">
-                            <i data-lucide="log-out" style="width:14px;height:14px;"></i> Cerrar Sesión
-                        </button>
-                    </div>
-                </div>
+            <div class="sidebar-footer">
+                <p class="sidebar-footer-title">CondoManager</p>
+                <span>Gestión Integral</span>
             </div>
         </nav>
 
         <!-- Main Content Area -->
         <main class="main-content">
-            <!-- Header Bar -->
-            <header class="top-bar" style="display:none;">
-                <h1 id="view-title">Resumen General</h1>
+            <!-- Top Header Bar (Mirion Style) -->
+            <header class="top-bar">
+                <div class="top-bar-left">
+                    <button class="nav-toggle-btn" id="nav-toggle-btn" aria-label="Abrir Menú" onclick="toggleNavDrawer()">
+                        <i data-lucide="menu"></i>
+                    </button>
+                    <div class="building-selector-container" id="building-selector-widget">
+                        <i data-lucide="search" class="icon-sm"></i>
+                        <select id="global-building-filter" class="select-compact" onchange="onGlobalBuildingChange(this.value)">
+                            <option value="">Todas las Torres / Edificios</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="nav-right">
+                    <div class="connection-status offline" id="connection-status-widget" title="Base Local (Simulada)">
+                        <span class="status-dot"></span>
+                        <span class="status-text">Base Local (Simulada)</span>
+                    </div>
+                    <button id="btn-pwa-install" class="btn btn-secondary-sm" style="display:none;" onclick="triggerPwaInstall()">
+                        <i data-lucide="download" class="icon-xs"></i> Instalar App
+                    </button>
+                    <div class="user-profile" style="position: relative; cursor: pointer;" onclick="toggleProfileDropdown(event)">
+                        <div class="profile-info">
+                            <p class="profile-role" id="user-display-role">Super Administrador</p>
+                            <p class="profile-name" id="user-display-name">Administración El Mirador</p>
+                        </div>
+                        <div class="profile-avatar"><i data-lucide="user"></i></div>
+                        <div class="profile-dropdown" id="profile-dropdown" style="display:none;">
+                            <button class="profile-dropdown-btn" onclick="logoutUser()">
+                                <i data-lucide="log-out" class="icon-sm"></i> Cerrar Sesión
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                <h1 id="view-title" style="display:none;">Resumen General</h1>
             </header>
-            
-            <div class="content-header-title" style="margin-bottom: 25px;">
-                <h1 id="view-title-main" style="font-family: var(--font-heading); font-size: 2rem; font-weight: 700; letter-spacing: -0.8px;">Resumen General</h1>
-            </div>
+
+            <div class="content-body">
+                <div class="content-header-title">
+                    <h1 id="view-title-main">Resumen General</h1>
+                </div>
 
             <!-- Notifications overlay -->
             <div id="toast-container" class="toast-container"></div>
@@ -197,9 +240,13 @@
                         </div>
                     </div>
                     <div class="chart-card progress-card">
-                        <div class="chart-header">
-                            <h3>Efectividad de Recaudación</h3>
-                            <span>Mes Actual (Junio 2026)</span>
+                        <div class="chart-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
+                            <div>
+                                <h3 style="margin-bottom: 2px;">Efectividad de Recaudación</h3>
+                                <span id="gauge-month-label" style="font-size: 0.8rem; color: var(--text-muted);">Mes Actual</span>
+                            </div>
+                            <select id="gauge-month-select" class="form-control select-compact" style="width: auto; height: 28px; padding: 2px 8px; font-size: 0.78rem; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-medium); border-radius: 6px; cursor: pointer;" onchange="changeGaugeMonth(this.value)">
+                            </select>
                         </div>
                         <div class="progress-gauge-container">
                             <div class="gauge-value" id="gauge-percent">0%</div>
@@ -262,31 +309,156 @@
             <!-- TAB: Departamentos -->
             <section id="tab-departamentos" class="tab-content">
                 <div class="table-card">
-                    <div class="table-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+                    <div class="table-header flex-between flex-wrap" style="gap: 15px;">
                         <div>
                             <h3>Directorio de Departamentos</h3>
                             <p class="card-subtitle" style="margin-top: 4px;">Consulta y edita los datos de los departamentos y contactos registrados.</p>
                         </div>
-                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                        <div class="flex-wrap flex-gap-sm">
                             <button class="btn btn-purple" onclick="openAdminCertificateModal()">
-                                <i data-lucide="award" style="width:14px;height:14px;"></i> Emitir Certificado
+                                <i data-lucide="award" class="icon-sm"></i> Emitir Certificado
                             </button>
                             <button class="btn btn-primary" onclick="openModal('modal-add-unit')">
-                                <i data-lucide="plus-circle" style="width:14px;height:14px;"></i> Registrar Departamento
+                                <i data-lucide="plus-circle" class="icon-sm"></i> Registrar Departamento
                             </button>
                             <button class="btn btn-secondary" onclick="document.getElementById('units-file-input').click()">
-                                <i data-lucide="upload-cloud" style="width:14px;height:14px;"></i> Carga Masiva (CSV/XLSX)
+                                <i data-lucide="upload-cloud" class="icon-sm"></i> Carga Masiva (CSV/XLSX)
                             </button>
                             <input type="file" id="units-file-input" style="display:none;" accept=".csv,.xlsx" onchange="uploadUnitsFile(event)">
+                        </div>
+                    </div>
+                    <div class="report-filter-bar" style="margin: 0 0 15px 0; padding: 12px 16px;">
+                        <div class="report-filter-row" style="display: flex; gap: 15px; align-items: flex-end; flex-wrap: wrap;">
+                            <div class="report-filter-item" style="flex: 1; min-width: 140px;">
+                                <label for="units-filter-unit">Departamento</label>
+                                <input type="text" id="units-filter-unit" placeholder="Ej: 101, PB4..." oninput="renderUnitsTable()">
+                            </div>
+                            <div class="report-filter-item" style="flex: 2; min-width: 250px;">
+                                <label for="units-filter-search">Propietario / Inquilino</label>
+                                <input type="text" id="units-filter-search" placeholder="Buscar por propietario o inquilino en la base..." oninput="renderUnitsTable()">
+                            </div>
+                            <div class="report-filter-actions">
+                                <button class="btn btn-secondary" onclick="document.getElementById('units-filter-unit').value=''; document.getElementById('units-filter-search').value=''; renderUnitsTable();" title="Limpiar filtros">
+                                    <i data-lucide="x"></i> Limpiar
+                                </button>
+                            </div>
                         </div>
                     </div>
                     <div class="table-responsive">
                         <table class="table-detailed" id="table-units">
                             <thead>
                                 <tr>
-                                    <th class="sortable" onclick="toggleSortUnits('id')">Depto <i data-lucide="chevrons-up-down" style="width:14px;height:14px;display:inline-block;vertical-align:middle;margin-left:4px;"></i></th>
-                                    <th class="sortable" onclick="toggleSortUnits('owner')">Propietario / Contacto <i data-lucide="chevrons-up-down" style="width:14px;height:14px;display:inline-block;vertical-align:middle;margin-left:4px;"></i></th>
-                                    <th class="sortable" onclick="toggleSortUnits('tenant')">Inquilino / Contacto <i data-lucide="chevrons-up-down" style="width:14px;height:14px;display:inline-block;vertical-align:middle;margin-left:4px;"></i></th>
+                                    <th class="sortable" onclick="toggleSortUnits('id')">Depto <i data-lucide="chevrons-up-down" class="sort-icon"></i></th>
+                                    <th>Torre / Edificio</th>
+                                    <th class="sortable" onclick="toggleSortUnits('owner')">Propietario / Contacto <i data-lucide="chevrons-up-down" class="sort-icon"></i></th>
+                                    <th class="sortable" onclick="toggleSortUnits('tenant')">Inquilino / Contacto <i data-lucide="chevrons-up-down" class="sort-icon"></i></th>
+                                    <th>Acciones</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <!-- Dynamic content -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB: Edificios y Torres -->
+            <section id="tab-edificios" class="tab-content">
+                <div class="table-card">
+                    <div class="table-header">
+                        <div>
+                            <h3>Gestión de Edificios y Torres</h3>
+                            <p class="card-subtitle" style="margin-top: 4px;">Configura las torres del condominio, alícuotas base por defecto y genera departamentos en bloque.</p>
+                        </div>
+                        <div class="flex-wrap flex-gap-sm">
+                            <button class="btn btn-purple" onclick="openModal('modal-bulk-units')">
+                                <i data-lucide="layers" class="icon-sm"></i> Generación Masiva por Pisos
+                            </button>
+                            <button class="btn btn-primary" onclick="openModal('modal-add-building')">
+                                <i data-lucide="plus-circle" class="icon-sm"></i> Registrar Nuevo Edificio
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="table-responsive" style="margin-top: 15px;">
+                        <table class="table-detailed" id="table-buildings">
+                            <thead>
+                                <tr>
+                                    <th>ID / Código</th>
+                                    <th>Nombre del Edificio</th>
+                                    <th>Dirección / Ubicación</th>
+                                    <th>Pisos</th>
+                                    <th class="text-right">Alícuota Base</th>
+                                    <th>Deptos Asociados</th>
+                                    <th class="text-right">Cartera Vencida</th>
+                                    <th>Acciones</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <!-- Dynamic content -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB: Áreas Comunales y Reservas -->
+            <section id="tab-areas-comunales" class="tab-content">
+                <div class="table-card" style="margin-bottom: 20px;">
+                    <div class="table-header">
+                        <div>
+                            <h3>Catálogo de Áreas Comunales</h3>
+                            <p class="card-subtitle" style="margin-top: 4px;">Espacios disponibles para recreación, asambleas y eventos sociales de los copropietarios.</p>
+                        </div>
+                        <div class="flex-wrap flex-gap-sm">
+                            <button class="btn btn-primary" onclick="openModal('modal-add-reservation')">
+                                <i data-lucide="calendar-plus" class="icon-sm"></i> Solicitar Reserva
+                            </button>
+                            <button class="btn btn-secondary admin-only" onclick="openModal('modal-add-common-area')">
+                                <i data-lucide="plus-circle" class="icon-sm"></i> Nueva Área Comunal
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <!-- Common Areas Cards Grid -->
+                    <div id="common-areas-grid" class="cards-grid" style="margin-top: 15px;">
+                        <!-- Dynamic area cards -->
+                    </div>
+                </div>
+
+                <!-- Reservations Schedule Table Card -->
+                <div class="table-card">
+                    <div class="table-header">
+                        <div>
+                            <h3>Agenda y Registro de Reservas</h3>
+                            <p class="card-subtitle" style="margin-top: 4px;">Monitoreo de solicitudes, horarios apartados y control de deudores en tiempo real.</p>
+                        </div>
+                        <div class="flex-wrap flex-gap-sm">
+                            <select id="filter-reservation-area" class="form-control" onchange="renderReservationsTable()" style="width: auto;">
+                                <option value="">Todas las Áreas</option>
+                            </select>
+                            <select id="filter-reservation-status" class="form-control" onchange="renderReservationsTable()" style="width: auto;">
+                                <option value="">Todos los Estados</option>
+                                <option value="Pendiente">Pendientes de Aprobación</option>
+                                <option value="Aprobada">Aprobadas / Confirmadas</option>
+                                <option value="Rechazada">Rechazadas</option>
+                                <option value="Cancelada">Canceladas</option>
+                            </select>
+                        </div>
+                    </div>
+                    
+                    <div class="table-responsive">
+                        <table class="table-detailed" id="table-reservations">
+                            <thead>
+                                <tr>
+                                    <th>Área Comunal</th>
+                                    <th>Depto / Solicitante</th>
+                                    <th>Fecha</th>
+                                    <th>Horario</th>
+                                    <th>Aforo / Evento</th>
+                                    <th class="text-right">Tarifa / Garantía</th>
+                                    <th>Estado</th>
                                     <th>Acciones</th>
                                 </tr>
                             </thead>
@@ -301,19 +473,19 @@
             <!-- TAB 2: Alícuotas -->
             <section id="tab-alicuotas" class="tab-content">
                 <!-- Generación de Alícuotas Panel (Masiva o Individual) -->
-                <div class="form-card" style="margin-bottom: 20px; padding: 15px; border-radius: 12px;">
-                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+                <div class="form-card" style="margin-bottom: 20px; padding: 16px;">
+                    <div class="flex-between flex-wrap" style="gap: 15px;">
                         <div>
                             <h4 style="margin: 0; font-size: 1rem; font-weight: 600; display: flex; align-items: center; gap: 8px;">
                                 <i data-lucide="badge-plus" class="text-purple"></i> Generar Emisión de Alícuotas
                             </h4>
                             <p class="card-subtitle" style="margin: 3px 0 0 0; font-size: 0.8rem;">Emite alícuotas mensuales de forma masiva o individual por departamento.</p>
                         </div>
-                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                            <select id="emit-aliquot-unit" onchange="handleEmitUnitChange()" style="width: 175px; padding: 8px 12px; border-radius: 8px;">
+                        <div class="flex-wrap flex-gap-sm">
+                            <select id="emit-aliquot-unit" class="form-control" onchange="handleEmitUnitChange()" style="width: 175px;">
                                 <option value="all">🏢 Todos (Masivo)</option>
                             </select>
-                            <select id="emit-aliquot-month" style="width: 130px; padding: 8px 12px; border-radius: 8px;">
+                            <select id="emit-aliquot-month" class="form-control" style="width: 130px;">
                                 <option value="Enero">Enero</option>
                                 <option value="Febrero">Febrero</option>
                                 <option value="Marzo">Marzo</option>
@@ -327,14 +499,14 @@
                                 <option value="Noviembre">Noviembre</option>
                                 <option value="Diciembre">Diciembre</option>
                             </select>
-                            <select id="emit-aliquot-year" style="width: 95px; padding: 8px 12px; border-radius: 8px;">
+                            <select id="emit-aliquot-year" class="form-control" style="width: 95px;">
                                 <option value="2026" selected>2026</option>
                                 <option value="2027">2027</option>
                                 <option value="2028">2028</option>
                             </select>
-                            <input type="number" id="emit-aliquot-amount" placeholder="Monto base ($)" step="0.01" min="0" style="width: 120px; padding: 8px 12px; border-radius: 8px; display: none;">
-                            <button class="btn btn-primary" onclick="emitAliquots()" style="padding: 8px 16px;">
-                                <i data-lucide="zap" style="width:14px;height:14px;"></i> <span id="btn-emit-text">Emitir Alícuotas</span>
+                            <input type="number" id="emit-aliquot-amount" class="form-control" placeholder="Monto base ($)" step="0.01" min="0" style="width: 120px; display: none;">
+                            <button class="btn btn-primary" onclick="emitAliquots()">
+                                <i data-lucide="zap" class="icon-sm"></i> <span id="btn-emit-text">Emitir Alícuotas</span>
                             </button>
                         </div>
                     </div>
@@ -347,7 +519,7 @@
                     <div class="search-filters" style="margin-bottom: 0;">
                         <div class="input-icon-group">
                             <i data-lucide="search"></i>
-                            <input type="text" id="filter-aliquot-search" placeholder="Buscar por Unidad o Propietario...">
+                            <input type="text" id="filter-aliquot-search" placeholder="Buscar por Unidad, Propietario o Inquilino...">
                         </div>
                         <select id="filter-aliquot-month">
                             <option value="">Todos los Meses</option>
@@ -377,6 +549,7 @@
                                     <th>ID</th>
                                     <th>Unidad</th>
                                     <th>Propietario</th>
+                                    <th>Inquilino</th>
                                     <th>Mes / Año</th>
                                     <th>Monto Alícuota</th>
                                     <th>Multa Recargo</th>
@@ -489,14 +662,33 @@
                         <div class="table-header">
                             <h3>Control de Deudores en Mora</h3>
                         </div>
+                        <div class="report-filter-bar" style="margin: 0 0 15px 0; padding: 12px 16px;">
+                            <div class="report-filter-row" style="display: flex; gap: 15px; align-items: flex-end; flex-wrap: wrap;">
+                                <div class="report-filter-item" style="flex: 1; min-width: 140px;">
+                                    <label for="debtors-filter-unit">Departamento</label>
+                                    <input type="text" id="debtors-filter-unit" placeholder="Ej: 101, PB4..." oninput="renderDebtorsTable()">
+                                </div>
+                                <div class="report-filter-item" style="flex: 2; min-width: 250px;">
+                                    <label for="debtors-filter-search">Propietario / Inquilino</label>
+                                    <input type="text" id="debtors-filter-search" placeholder="Buscar por propietario o inquilino en la base..." oninput="renderDebtorsTable()">
+                                </div>
+                                <div class="report-filter-actions">
+                                    <button class="btn btn-secondary" onclick="clearDebtorsFilter()" title="Limpiar filtros">
+                                        <i data-lucide="x"></i> Limpiar
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
                         <div class="table-responsive">
                             <table class="table-detailed" id="table-debtors">
                                 <thead>
                                     <tr>
                                         <th>Unidad</th>
                                         <th>Propietario</th>
+                                        <th>Inquilino</th>
                                         <th>Meses Vencidos</th>
-                                        <th>Detalles de Deuda</th>
+                                        <th>Detalles Deuda (Alícuotas)</th>
+                                        <th>Detalle Cargos Extras</th>
                                         <th>Deuda Total</th>
                                         <th>Acción de Cobro</th>
                                     </tr>
@@ -554,6 +746,73 @@
                         <button class="btn btn-secondary" onclick="openModal('modal-add-bank')">
                             <i data-lucide="badge-plus" style="width:14px;height:14px;"></i> Registrar Movimiento Manual
                         </button>
+                    </div>
+                </div>
+
+                <!-- RESUMEN DE TESORERÍA Y FONDOS LEGALES (ECUADOR) -->
+                <div class="cards-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-bottom: 24px;">
+                    <div class="glass-card stat-card">
+                        <div class="stat-header">
+                            <span class="stat-title">Fondo Operativo (Disponible)</span>
+                            <div class="stat-icon-wrapper" style="background: rgba(16, 185, 129, 0.15); color: #34d399;">
+                                <i data-lucide="building-2"></i>
+                            </div>
+                        </div>
+                        <div class="stat-value" id="treasury-operating-fund">$0.00</div>
+                        <div class="stat-footer">
+                            <span style="font-size: 0.8rem; color: var(--text-muted);">Para gastos ordinarios, servicios y nómina</span>
+                        </div>
+                    </div>
+
+                    <div class="glass-card stat-card">
+                        <div class="stat-header">
+                            <span class="stat-title">Fondo de Reserva (<span id="treasury-reserve-pct">5</span>% Legal)</span>
+                            <div class="stat-icon-wrapper" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc;">
+                                <i data-lucide="shield-check"></i>
+                            </div>
+                        </div>
+                        <div class="stat-value" id="treasury-reserve-fund">$0.00</div>
+                        <div class="stat-footer">
+                            <span style="font-size: 0.8rem; color: var(--text-muted);">Ley Propiedad Horizontal (Reparaciones mayores)</span>
+                        </div>
+                    </div>
+
+                    <div class="glass-card stat-card">
+                        <div class="stat-header">
+                            <span class="stat-title">Caja Chica (Efectivo Menor)</span>
+                            <div class="stat-icon-wrapper" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24;">
+                                <i data-lucide="wallet"></i>
+                            </div>
+                        </div>
+                        <div class="stat-value" id="treasury-petty-cash">$0.00</div>
+                        <div class="stat-footer" style="display:flex; justify-content:space-between; align-items:center;">
+                            <span style="font-size: 0.8rem; color: var(--text-muted);">Gastos inmediatos</span>
+                            <div style="display:flex; gap:6px;">
+                                <button class="btn btn-secondary-sm" onclick="openModal('modal-add-petty-cash')" style="padding:3px 8px; font-size:0.75rem;">+ Vale</button>
+                                <button class="btn btn-secondary-sm" onclick="openPettyCashHistoryModal()" style="padding:3px 8px; font-size:0.75rem;">Arqueo</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- AUTO-CONCILIACIÓN INTELIGENTE (MOTOR DE HEURÍSTICA Y PUNTUACIÓN) -->
+                <div class="table-card" style="margin-bottom: 24px; border-left: 4px solid var(--accent-light);">
+                    <div class="table-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+                        <div>
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <h3 style="margin:0;"><i data-lucide="sparkles" style="color:var(--accent-light);"></i> Auto-Conciliación Inteligente con Heurística</h3>
+                                <span class="badge" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc;" id="badge-smart-sug-count">0 sugerencias</span>
+                            </div>
+                            <p class="card-subtitle" style="margin-top: 4px;">Cruce automático multi-factor de transferencias bancarias ecuatorianas por monto, depto en concepto, cédula y fecha.</p>
+                        </div>
+                        <button class="btn btn-primary" id="btn-auto-reconcile-all" onclick="runSmartAutoReconciliation()" disabled>
+                            <i data-lucide="sparkles"></i> Auto-Conciliar Alta Certeza (>= 80%) (<span id="smart-sug-high-count">0</span>)
+                        </button>
+                    </div>
+
+                    <!-- Suggestions list container -->
+                    <div id="smart-suggestions-container" style="padding: 15px; display: flex; flex-direction: column; gap: 10px;">
+                        <!-- Dynamic candidate cards -->
                     </div>
                 </div>
 
@@ -617,7 +876,7 @@
                             <div style="flex: 1; display: flex; justify-content: flex-end; align-items: center; gap: 12px; flex-wrap: wrap;">
                                 <div style="display: flex; align-items: center; gap: 6px;">
                                     <span style="font-size: 0.78rem; color: var(--text-muted); white-space: nowrap;">Recibo a nombre de:</span>
-                                    <select id="pair-input-recipient" style="padding: 4px 8px; border-radius: 4px; border: 1px solid var(--border-color); background-color: var(--card-bg); color: var(--text-color); font-size: 0.78rem;">
+                                    <select id="pair-input-recipient" style="padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border-medium); background-color: var(--bg-input); color: var(--text-primary); font-size: 0.78rem;">
                                         <option value="inquilino">Inquilino (Por Defecto)</option>
                                         <option value="propietario">Propietario / Dueño</option>
                                     </select>
@@ -693,6 +952,12 @@
                             <select id="rep-filter-unit">
                                 <option value="">Todos los departamentos</option>
                             </select>
+                        </div>
+
+                        <!-- Propietario / Inquilino (Single field for both) -->
+                        <div class="report-filter-item" id="filter-group-resident">
+                            <label for="rep-filter-resident">Propietario / Inquilino</label>
+                            <input type="text" id="rep-filter-resident" placeholder="Buscar propietario o inquilino..." onkeydown="if(event.key==='Enter') loadReportPreview()">
                         </div>
 
                         <!-- Dynamic Type/Category filter -->
@@ -781,6 +1046,18 @@
                                     <strong>Caso 4: Alícuota Extraordinaria (Ascensor)</strong>
                                     <span>Depto 701 - Cuota extraordinaria ascensor.</span>
                                 </button>
+                                <button class="btn btn-secondary btn-block text-left" onclick="loadCaseTemplate('saldo')">
+                                    <strong>Caso 5: Consulta de Saldo / Deuda</strong>
+                                    <span>"Hola, cuánto debo en el Depto 701?" (Desglose de alícuotas y multas).</span>
+                                </button>
+                                <button class="btn btn-secondary btn-block text-left" onclick="loadCaseTemplate('areas')">
+                                    <strong>Caso 6: Áreas Comunales</strong>
+                                    <span>"Cuáles son las áreas comunales disponibles y sus normas?"</span>
+                                </button>
+                                <button class="btn btn-secondary btn-block text-left" onclick="loadCaseTemplate('certificado')">
+                                    <strong>Caso 7: Certificado de No Adeudar</strong>
+                                    <span>"Certificado de no adeudar Depto 106" (Descarga directa en PDF).</span>
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -813,10 +1090,19 @@
                         <div class="phone-chat-body" id="chat-messages-container">
                             <div class="chat-date">HOY</div>
                             <div class="message message-incoming">
-                                <p id="chatbot-intro-message">¡Hola! Soy el asistente virtual del Condominio El Mirador. Por favor, envíame los datos de tu comprobante de pago de alícuotas o expensas y adjunta tu comprobante físico (PDF o imagen) para registrarlo de inmediato.</p>
+                                <p id="chatbot-intro-message">¡Hola! Soy el asistente virtual del Condominio El Mirador. Escribe <b>saldo</b> para ver tus valores pendientes, <b>áreas</b> para consultar amenidades, <b>certificado</b> para obtener tu certificado de no adeudar, o adjunta la foto de tu comprobante de pago.</p>
                                 <span class="message-time">12:00 PM</span>
                             </div>
                             <!-- Dynamic messages go here -->
+                        </div>
+
+                        <!-- Quick action chips -->
+                        <div class="chat-quick-actions" style="display:flex; gap:6px; overflow-x:auto; padding: 8px 12px; background: rgba(0,0,0,0.2); border-top: 1px solid var(--border-glass);">
+                            <button type="button" class="btn btn-secondary-sm" style="font-size:0.75rem; padding: 3px 8px; white-space: nowrap;" onclick="sendQuickBotMessage('Hola')">👋 Saludo</button>
+                            <button type="button" class="btn btn-secondary-sm" style="font-size:0.75rem; padding: 3px 8px; white-space: nowrap;" onclick="sendQuickBotMessage('Saldo Depto 106')">💳 Saldo 106</button>
+                            <button type="button" class="btn btn-secondary-sm" style="font-size:0.75rem; padding: 3px 8px; white-space: nowrap;" onclick="sendQuickBotMessage('Saldo Depto 701')">💳 Saldo 701</button>
+                            <button type="button" class="btn btn-secondary-sm" style="font-size:0.75rem; padding: 3px 8px; white-space: nowrap;" onclick="sendQuickBotMessage('Áreas comunales disponibles')">🏢 Áreas</button>
+                            <button type="button" class="btn btn-secondary-sm" style="font-size:0.75rem; padding: 3px 8px; white-space: nowrap;" onclick="sendQuickBotMessage('Certificado de no adeudar Depto 106')">📜 Certificado</button>
                         </div>
 
                         <!-- Chat input area -->
@@ -833,7 +1119,7 @@
                                     <i data-lucide="file"></i> <span id="file-name-text">file.jpg</span>
                                     <button type="button" onclick="clearAttachedFile()">&times;</button>
                                 </span>
-                                <textarea id="chat-message-text" rows="1" placeholder="Escribe un mensaje de comprobante..." required></textarea>
+                                <textarea id="chat-message-text" rows="1" placeholder="Escribe 'saldo', 'áreas', 'certificado' o adjunta tu comprobante..." required></textarea>
                             </div>
                             
                             <button type="submit" class="chat-send-btn" id="chat-send-btn">
@@ -901,6 +1187,11 @@
                             <div class="form-group">
                                 <label for="config-currency">Moneda de Visualización</label>
                                 <input type="text" id="config-currency" value="$" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="config-reserve-percentage">Fondo de Reserva Legal (% Ley Propiedad Horizontal)</label>
+                                <input type="number" id="config-reserve-percentage" step="0.5" min="0.0" max="100.0" value="5.0" required>
+                                <p class="input-helper">Porcentaje legal reservado sobre ingresos recaudados (por defecto 5% en Ecuador).</p>
                             </div>
                             <div class="form-group">
                                 <label for="config-condo-name">Nombre del Condominio</label>
@@ -1201,6 +1492,25 @@
                             </table>
                         </div>
                     </div>
+                <!-- Control de Recordatorios Automáticos de Cobro (Fase 3) -->
+                <div class="table-card" style="margin-top: 25px; border-left: 4px solid var(--accent-light);">
+                    <div class="table-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+                        <div>
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <h3 style="margin:0;"><i data-lucide="send" style="color:var(--accent-light);"></i> Recordatorios Automáticos de Cobro</h3>
+                                <span class="badge badge-purple" style="font-size:0.75rem;">Email & WhatsApp</span>
+                            </div>
+                            <p class="card-subtitle" style="margin-top: 4px;">Dispara o previsualiza avisos preventivos de alícuotas del mes o notificaciones urgentes de mora y recargo.</p>
+                        </div>
+                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                            <button class="btn btn-secondary" onclick="openPreviewRemindersModal('preventive')">
+                                <i data-lucide="eye" style="width:14px;height:14px;"></i> Previsualizar Preventivos
+                            </button>
+                            <button class="btn btn-primary" onclick="openPreviewRemindersModal('overdue')">
+                                <i data-lucide="alert-triangle" style="width:14px;height:14px;"></i> Previsualizar Avisos de Mora
+                            </button>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Notification Logs / Bitácora de Envíos -->
@@ -1228,6 +1538,137 @@
                             </thead>
                             <tbody>
                                 <!-- Dynamic logs loaded here -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Backups & Disaster Recovery Card -->
+                <div class="table-card" style="margin-top: 25px;">
+                    <div class="form-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                        <div>
+                            <h3><i data-lucide="database"></i> Copias de Seguridad y Respaldos (Backups)</h3>
+                            <p class="card-subtitle">Instantáneas atómicas descargables de la base de datos (SQLite/PostgreSQL) y volcado JSON para contingencias, auditoría o migración.</p>
+                        </div>
+                        <div style="display: flex; gap: 10px;">
+                            <button class="btn btn-primary" onclick="triggerImmediateBackup()"><i data-lucide="save"></i> 💾 Generar Respaldo Ahora</button>
+                            <button class="btn btn-secondary-sm" onclick="loadBackupsList()"><i data-lucide="refresh-cw"></i> Actualizar</button>
+                        </div>
+                    </div>
+                    <div class="table-responsive" style="margin-top: 15px;">
+                        <table class="table-detailed" id="table-backups-list">
+                            <thead>
+                                <tr>
+                                    <th>Archivo</th>
+                                    <th>Tipo</th>
+                                    <th>Tamaño</th>
+                                    <th>Fecha de Creación</th>
+                                    <th>Acción</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <!-- Dynamic backups loaded here -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB: Auditoría y Seguridad (Audit Trail) -->
+            <section id="tab-audit" class="tab-content">
+                <div class="section-header" style="margin-bottom: 20px;">
+                    <h2>🛡️ Bitácora de Auditoría y Gobernanza (Audit Trail)</h2>
+                    <p class="section-subtitle">Registro cronológico inmutable de todas las acciones operativas y financieras (creación, edición, eliminación, aprobación y respaldos).</p>
+                </div>
+
+                <!-- Metrics Grid -->
+                <div class="dashboard-grid" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 25px;">
+                    <div class="metric-card">
+                        <div class="metric-icon" style="background: rgba(99, 102, 241, 0.2); color: #818cf8;">
+                            <i data-lucide="activity"></i>
+                        </div>
+                        <div class="metric-details">
+                            <span class="metric-title">Total de Eventos</span>
+                            <span class="metric-value" id="audit-metric-total">0</span>
+                        </div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-icon" style="background: rgba(16, 185, 129, 0.2); color: #34d399;">
+                            <i data-lucide="plus-circle"></i>
+                        </div>
+                        <div class="metric-details">
+                            <span class="metric-title">Creaciones</span>
+                            <span class="metric-value" id="audit-metric-creates">0</span>
+                        </div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-icon" style="background: rgba(59, 130, 246, 0.2); color: #60a5fa;">
+                            <i data-lucide="edit"></i>
+                        </div>
+                        <div class="metric-details">
+                            <span class="metric-title">Modificaciones / Aprob.</span>
+                            <span class="metric-value" id="audit-metric-updates">0</span>
+                        </div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-icon" style="background: rgba(239, 68, 68, 0.2); color: #f87171;">
+                            <i data-lucide="trash-2"></i>
+                        </div>
+                        <div class="metric-details">
+                            <span class="metric-title">Eliminaciones / Cancel.</span>
+                            <span class="metric-value" id="audit-metric-deletes">0</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Table Card with Filter Toolbar -->
+                <div class="table-card">
+                    <div class="form-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+                        <div>
+                            <h3><i data-lucide="history"></i> Trazabilidad Operativa</h3>
+                            <p class="card-subtitle">Eventos inmutables almacenados para rendición de cuentas y auditoría contable.</p>
+                        </div>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                            <input type="text" id="audit-filter-search" class="form-control" placeholder="Buscar por depto, ID o texto..." style="width: 220px; font-size: 0.85rem;" onkeyup="if(event.key==='Enter') loadAuditLogs()">
+                            <select id="audit-filter-action" class="form-control" style="width: 140px; font-size: 0.85rem;" onchange="loadAuditLogs()">
+                                <option value="">Todas las Acciones</option>
+                                <option value="CREATE">CREATE</option>
+                                <option value="UPDATE">UPDATE</option>
+                                <option value="DELETE">DELETE</option>
+                                <option value="APPROVE">APPROVE</option>
+                                <option value="REJECT">REJECT</option>
+                                <option value="CANCEL">CANCEL</option>
+                                <option value="BACKUP">BACKUP</option>
+                            </select>
+                            <select id="audit-filter-resource" class="form-control" style="width: 160px; font-size: 0.85rem;" onchange="loadAuditLogs()">
+                                <option value="">Todos los Recursos</option>
+                                <option value="aliquot">Alícuotas</option>
+                                <option value="expense">Gastos</option>
+                                <option value="petty_cash">Caja Chica</option>
+                                <option value="common_area_reservation">Reservas Comunales</option>
+                                <option value="settings">Configuraciones</option>
+                                <option value="building">Edificios / Torres</option>
+                            </select>
+                            <button class="btn btn-primary-sm" onclick="loadAuditLogs()"><i data-lucide="search" style="width:14px;height:14px;"></i> Filtrar</button>
+                            <button class="btn btn-secondary-sm" onclick="clearAuditFilters()"><i data-lucide="rotate-ccw" style="width:14px;height:14px;"></i> Limpiar</button>
+                        </div>
+                    </div>
+
+                    <div class="table-responsive" style="margin-top: 15px; max-height: 600px; overflow-y: auto;">
+                        <table class="table-detailed" id="table-audit-logs">
+                            <thead>
+                                <tr>
+                                    <th>Fecha / Hora</th>
+                                    <th>Acción</th>
+                                    <th>Recurso & ID</th>
+                                    <th>Usuario & Rol</th>
+                                    <th>IP Origen</th>
+                                    <th>Detalle</th>
+                                    <th>Detalles / Diff</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <!-- Dynamic audit logs loaded here -->
                             </tbody>
                         </table>
                     </div>
@@ -1332,6 +1773,7 @@
                     </div>
                 </div>
             </section>
+            </div>
         </main>
     </div>
 
@@ -1355,8 +1797,38 @@
                 
                 <div class="form-group">
                     <label for="modal-input-amount">Monto Depositado / Recibido ($)</label>
-                    <input type="number" id="modal-input-amount" step="0.01" min="0.01" required>
-                    <p class="input-helper">Si el monto depositado es menor al debido, se registrará como abono (pago parcial). Si es mayor, el remanente se aplicará a la deuda histórica.</p>
+                    <input type="number" id="modal-input-amount" step="0.01" min="0.01" oninput="checkModalSurplus()" required>
+                    <p class="input-helper">Puedes editar el monto si hubo un error de lectura OCR.</p>
+                </div>
+
+                <!-- Contenedor dinámico de Confirmación de Saldo Excedente -->
+                <div id="modal-surplus-container" style="display: none; background: rgba(59, 130, 246, 0.07); border: 1.5px solid rgba(59, 130, 246, 0.35); border-radius: 8px; padding: 14px; margin-bottom: 16px;">
+                    <div style="display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px;">
+                        <i data-lucide="help-circle" style="color: #2563eb; width: 22px; height: 22px; flex-shrink: 0; margin-top: 2px;"></i>
+                        <div>
+                            <strong style="color: #1e40af; font-size: 0.95rem;">Aplicación del Saldo Excedente</strong>
+                            <p id="modal-surplus-text" style="margin: 4px 0 0 0; font-size: 0.85rem; color: #334155; line-height: 1.35;"></p>
+                        </div>
+                    </div>
+                    <label style="font-size: 0.85rem; font-weight: 600; color: #1e293b; margin-bottom: 8px; display: block;">
+                        Confirmación: ¿A dónde deseas acreditar el saldo restante?
+                    </label>
+                    <div style="display: flex; flex-direction: column; gap: 8px;">
+                        <label id="modal-surplus-opt-debt-label" style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 0.875rem; background: #fff; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1;">
+                            <input type="radio" name="modal-surplus-destination" id="modal-surplus-dest-debt" value="debt" style="margin-top: 3px;">
+                            <span>
+                                <strong style="color: #b91c1c;">Abonar a Deuda Pendiente</strong>
+                                <small id="modal-surplus-debt-desc" style="display: block; color: #64748b; font-size: 0.8rem; margin-top: 2px;"></small>
+                            </span>
+                        </label>
+                        <label id="modal-surplus-opt-future-label" style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 0.875rem; background: #fff; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1;">
+                            <input type="radio" name="modal-surplus-destination" id="modal-surplus-dest-future" value="future_aliquots" checked style="margin-top: 3px;">
+                            <span>
+                                <strong style="color: #15803d;">Abonar a la(s) Siguiente(s) Alícuota(s)</strong>
+                                <small id="modal-surplus-future-desc" style="display: block; color: #64748b; font-size: 0.8rem; margin-top: 2px;">Pagar por adelantado los meses posteriores en orden cronológico.</small>
+                            </span>
+                        </label>
+                    </div>
                 </div>
                 
                 <div class="form-group">
@@ -1367,7 +1839,7 @@
                 
                 <div class="form-group">
                     <label for="modal-input-payment-date">Fecha de Pago Autorizada</label>
-                    <input type="date" id="modal-input-payment-date" required>
+                    <input type="date" id="modal-input-payment-date" onchange="updateModalLateFee()" required>
                 </div>
 
                 <div class="form-group">
@@ -1403,6 +1875,23 @@
                 <div class="form-group">
                     <label for="unit-id">Número de Departamento</label>
                     <input type="text" id="unit-id" placeholder="Ej. 101, 701" required>
+                </div>
+
+                <div class="modal-form-grid-3col">
+                    <div class="form-group">
+                        <label for="unit-building-id">Edificio / Torre</label>
+                        <select id="unit-building-id">
+                            <!-- Populated dynamically -->
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="unit-floor">Piso</label>
+                        <input type="number" id="unit-floor" placeholder="Ej. 1" min="0">
+                    </div>
+                    <div class="form-group">
+                        <label for="unit-aliquot-percentage">% Alícuota</label>
+                        <input type="number" step="0.0001" id="unit-aliquot-percentage" placeholder="Ej. 2.5">
+                    </div>
                 </div>
 
                 <div class="modal-form-grid-2col">
@@ -1606,6 +2095,40 @@
         </div>
     </div>
 
+    <!-- Modal for Viewing Abonos History -->
+    <div id="modal-abonos-history" class="modal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3><i data-lucide="history"></i> Historial de Abonos a la Deuda</h3>
+                <span class="close-btn" onclick="closeModal('modal-abonos-history')">&times;</span>
+            </div>
+            <div style="padding: 10px 0;">
+                <div id="abonos-history-header" style="background: var(--bg-card); border: 1px solid var(--border-glass); border-radius: var(--radius-md); padding: 14px; margin-bottom: 16px;">
+                    <!-- Dynamic debt summary -->
+                </div>
+                <div class="table-responsive">
+                    <table class="table-detailed" id="table-abonos-history">
+                        <thead>
+                            <tr>
+                                <th>#</th>
+                                <th>Fecha</th>
+                                <th>Referencia</th>
+                                <th class="text-right">Monto Abonado</th>
+                                <th>Estado</th>
+                            </tr>
+                        </thead>
+                        <tbody id="table-abonos-history-body">
+                            <!-- Dynamic abonos rows -->
+                        </tbody>
+                    </table>
+                </div>
+                <div class="form-actions" style="display: flex; justify-content: flex-end; margin-top: 20px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal('modal-abonos-history')">Cerrar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Modal for Edit Aliquot and Bank Reference -->
     <div id="modal-edit-aliquot" class="modal">
         <div class="modal-content">
@@ -1704,6 +2227,10 @@
                     <input type="file" id="receipt-manual-file" accept="image/*,application/pdf">
                 </div>
                 <div class="form-group">
+                    <label for="receipt-manual-amount">Monto del Depósito ($) <span style="font-weight: normal; font-size: 0.85em; color: var(--text-muted);">(Opcional, sobrescribe lectura OCR)</span></label>
+                    <input type="number" id="receipt-manual-amount" step="0.01" min="0" placeholder="Ej. 100.00 (Opcional, editar si OCR leyó mal)">
+                </div>
+                <div class="form-group">
                     <label for="receipt-manual-text">Texto del Mensaje de WhatsApp</label>
                     <textarea id="receipt-manual-text" rows="3" placeholder="Pega el mensaje recibido (ej. Departamento: 701, Mes: Abril...)" required></textarea>
                 </div>
@@ -1755,12 +2282,19 @@
                 <span class="close-btn" onclick="closeModal('modal-upload-statement')">&times;</span>
             </div>
             <div class="form-layout">
-                <p class="card-subtitle" style="margin-bottom: 15px;">Sube tu estado de cuenta en formato PDF, Imagen, Excel (XLSX) o CSV.</p>
+                <p class="card-subtitle" style="margin-bottom: 15px;">Sube tu estado de cuenta en formato PDF, Imagen, Excel (XLSX), CSV o TXT (Multibanco Ecuador: Pichincha, Guayaquil, Produbanco, Pacífico, Internacional, Austro, Cooperativas).</p>
                 <div class="drag-drop-zone" id="statement-upload-zone">
                     <i data-lucide="file-up" class="upload-icon"></i>
                     <p class="upload-text">Arrastra el archivo aquí o haz clic para buscar</p>
-                    <span class="upload-hint">Formatos: PDF, PNG, JPG, JPEG, XLSX, CSV</span>
-                    <input type="file" id="statement-file-input" style="display:none;" accept="image/*,application/pdf,.csv,.xlsx">
+                    <span class="upload-hint">Formatos: PDF, PNG, JPG, JPEG, XLSX, CSV, TXT, TSV</span>
+                    <input type="file" id="statement-file-input" style="display:none;" accept="image/*,application/pdf,.csv,.xlsx,.txt,.tsv">
+                </div>
+                <div id="statement-detected-bank-box" style="display:none; margin-top: 12px; padding: 10px 14px; background: rgba(59, 130, 246, 0.1); border-left: 3px solid #3b82f6; border-radius: 6px; font-size: 0.85rem; align-items: center; justify-content: space-between;">
+                    <div>
+                        <i data-lucide="building-2" style="width: 14px; height: 14px; vertical-align: middle; margin-right: 5px; color: #3b82f6;"></i>
+                        <span>Banco Detectado:</span> <strong id="statement-detected-bank-name" style="color: #60a5fa;">-</strong>
+                    </div>
+                    <span class="badge badge-emerald" style="font-size: 0.75rem;">Multibanco Auto</span>
                 </div>
                 <div class="file-info-bar" id="statement-file-info" style="display:none; margin-top:15px; justify-content: space-between; align-items: center;">
                     <div class="file-name"><i data-lucide="file"></i> <span id="statement-file-name-text">nombre_archivo.xlsx</span></div>
@@ -1773,9 +2307,117 @@
         </div>
     </div>
 
+    <!-- Modal for Adding Petty Cash Transaction -->
+    <div id="modal-add-petty-cash" class="modal">
+        <div class="modal-content modal-md">
+            <div class="modal-header">
+                <h3><i data-lucide="receipt"></i> Registrar Movimiento de Caja Chica</h3>
+                <span class="close-btn" onclick="closeModal('modal-add-petty-cash')">&times;</span>
+            </div>
+            <form id="form-add-petty-cash" onsubmit="handlePettyCashSubmit(event)" class="form-layout">
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="petty-type">Tipo de Movimiento</label>
+                        <select id="petty-type" class="form-control" required>
+                            <option value="Egreso" selected>Egreso (Gasto Menor)</option>
+                            <option value="Ingreso">Ingreso (Reposición de Caja)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="petty-amount">Monto ($ USD)</label>
+                        <input type="number" id="petty-amount" step="0.01" min="0.01" placeholder="0.00" required>
+                    </div>
+                </div>
+
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="petty-date">Fecha</label>
+                        <input type="date" id="petty-date" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="petty-category">Categoría</label>
+                        <select id="petty-category" class="form-control" required>
+                            <option value="Mantenimiento menor" selected>Mantenimiento Menor</option>
+                            <option value="Cerrajería">Cerrajería</option>
+                            <option value="Suministros">Suministros / Papelería</option>
+                            <option value="Aseo">Aseo y Limpieza</option>
+                            <option value="Fotocopias">Fotocopias e Impresiones</option>
+                            <option value="Reposición">Reposición de Caja Chica</option>
+                            <option value="Varios">Varios / Otros</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="petty-concept">Concepto / Detalle</label>
+                    <input type="text" id="petty-concept" placeholder="Ej. Copias de llaves para conserjería" required>
+                </div>
+
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="petty-voucher">Nro. Factura / Comprobante</label>
+                        <input type="text" id="petty-voucher" placeholder="Ej. Fac-00123 / Recibo 45">
+                    </div>
+                    <div class="form-group">
+                        <label for="petty-responsible">Responsable / Custodio</label>
+                        <input type="text" id="petty-responsible" placeholder="Ej. Conserje / Administrador">
+                    </div>
+                </div>
+
+                <div class="form-actions" style="display: flex; gap: 10px; margin-top: 15px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal('modal-add-petty-cash')">Cancelar</button>
+                    <button type="submit" class="btn btn-primary flex-1">Guardar Movimiento</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal for Viewing Petty Cash History -->
+    <div id="modal-view-petty-cash" class="modal">
+        <div class="modal-content modal-xl">
+            <div class="modal-header">
+                <div class="flex-gap-sm">
+                    <h3><i data-lucide="wallet"></i> Arqueo e Historial de Caja Chica</h3>
+                    <span id="petty-cash-current-badge" class="badge badge-success">Saldo: $0.00</span>
+                </div>
+                <span class="close-btn" onclick="closeModal('modal-view-petty-cash')">&times;</span>
+            </div>
+            <div style="padding: 15px 0;">
+                <div class="flex-between" style="margin-bottom: 15px;">
+                    <p style="color: var(--text-muted); font-size: 0.88rem; margin: 0;">Registro de gastos menores y reposiciones del fondo de caja chica.</p>
+                    <button class="btn btn-primary btn-sm" onclick="openModal('modal-add-petty-cash')">
+                        <i data-lucide="plus" class="icon-xs"></i> Nuevo Movimiento
+                    </button>
+                </div>
+                <div class="table-responsive" style="max-height: 400px; overflow-y: auto;">
+                    <table class="table-detailed" id="table-petty-cash">
+                        <thead>
+                            <tr>
+                                <th>Fecha</th>
+                                <th>Tipo</th>
+                                <th class="text-right">Monto</th>
+                                <th>Categoría</th>
+                                <th>Concepto</th>
+                                <th>Nro. Factura</th>
+                                <th>Responsable</th>
+                                <th>Acción</th>
+                            </tr>
+                        </thead>
+                        <tbody id="petty-cash-table-body">
+                            <!-- Injected dynamically -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: flex-end; margin-top: 10px;">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modal-view-petty-cash')">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Modal for Admin Certificate Emission -->
     <div id="modal-admin-certificate" class="modal">
-        <div class="modal-content" style="max-width: 520px;">
+        <div class="modal-content modal-md">
             <div class="modal-header">
                 <h3><i data-lucide="award"></i> Emitir Certificado de No Adeudar</h3>
                 <span class="close-btn" onclick="closeModal('modal-admin-certificate')">&times;</span>
@@ -1820,12 +2462,12 @@
             
             <!-- Login Form -->
             <form id="form-login" class="form-layout" onsubmit="handleLoginSubmit(event)">
-                <input type="hidden" id="login-role" value="">
+                <input type="hidden" id="login-role" value="superadmin">
                 <input type="hidden" id="login-cedula" value="">
                 <input type="hidden" id="login-email" value="">
                 <div class="form-group">
                     <label for="login-identifier">Cédula o Correo Electrónico</label>
-                    <input type="text" id="login-identifier" placeholder="Ej. 1713916854 o admin@condo.com" required autocomplete="username">
+                    <input type="text" id="login-identifier" placeholder="Ej. 1713916854 o admin@condo.com" required autocomplete="username" oninput="if(document.getElementById('login-cedula')) document.getElementById('login-cedula').value=this.value; if(document.getElementById('login-email')) document.getElementById('login-email').value=this.value;">
                 </div>
                 <div class="form-group" id="login-password-group">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
@@ -1841,12 +2483,12 @@
             
             <!-- Recover Form (hidden by default) -->
             <form id="form-recover" class="form-layout" style="display:none;" onsubmit="handleRecoverSubmit(event)">
-                <input type="hidden" id="recover-role" value="">
+                <input type="hidden" id="recover-role" value="superadmin">
                 <input type="hidden" id="recover-cedula" value="">
                 <input type="hidden" id="recover-email" value="">
                 <div class="form-group">
                     <label for="recover-identifier">Cédula o Correo Electrónico Registrado</label>
-                    <input type="text" id="recover-identifier" placeholder="Ej. 1713916854 o usuario@correo.com" required>
+                    <input type="text" id="recover-identifier" placeholder="Ej. 1713916854 o usuario@correo.com" required oninput="if(document.getElementById('recover-cedula')) document.getElementById('recover-cedula').value=this.value; if(document.getElementById('recover-email')) document.getElementById('recover-email').value=this.value;">
                 </div>
                 <button type="submit" class="btn btn-purple btn-block" style="margin-top: 10px;">Solicitar Clave Temporal</button>
                 <p class="input-helper" style="text-align: center; margin-top: 8px;">Se enviará una clave temporal de un solo uso a tu correo registrado.</p>
@@ -1879,7 +2521,376 @@
         </div>
     </div>
 
+    <!-- Modal for Add/Edit Building -->
+    <div id="modal-add-building" class="modal">
+        <div class="modal-content modal-md">
+            <div class="modal-header">
+                <h3 id="modal-building-title"><i data-lucide="building"></i> Registrar Nuevo Edificio / Torre</h3>
+                <span class="close-btn" onclick="closeModal('modal-add-building')">&times;</span>
+            </div>
+            <form id="form-add-building" class="form-layout" onsubmit="handleBuildingSubmit(event)">
+                <div class="form-group">
+                    <label for="building-id">Código / Identificador</label>
+                    <input type="text" id="building-id" placeholder="Ej. TORRE-1, BLQ-A, TORRE-B" required>
+                    <p class="input-helper">Código único que identificará esta torre en el sistema.</p>
+                </div>
+                <div class="form-group">
+                    <label for="building-name">Nombre del Edificio / Torre</label>
+                    <input type="text" id="building-name" placeholder="Ej. Torre 1 - Los Pinos" required>
+                </div>
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="building-floors">Nro. de Pisos</label>
+                        <input type="number" id="building-floors" min="1" max="60" value="5" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="building-default-aliquot">Alícuota Base Sugerida ($)</label>
+                        <input type="number" id="building-default-aliquot" step="0.01" min="0" value="25.00" required>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="building-address">Dirección / Ubicación interna</label>
+                    <input type="text" id="building-address" placeholder="Ej. Entrada principal junto al parqueadero">
+                </div>
+                <div class="form-group">
+                    <label for="building-bank-account">Cuenta Bancaria / Subcentro de Costo</label>
+                    <input type="text" id="building-bank-account" placeholder="Ej. Banco Pichincha Cta. Cte. Nro. 2100...">
+                </div>
+                <div class="form-group">
+                    <label for="building-notes">Notas / Observaciones</label>
+                    <textarea id="building-notes" rows="2" placeholder="Detalles de construcción, accesos o administración..."></textarea>
+                </div>
+                <div class="form-actions" style="display: flex; gap: 10px; margin-top: 20px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal('modal-add-building')">Cancelar</button>
+                    <button type="submit" id="btn-submit-building" class="btn btn-primary flex-1">Guardar Edificio</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal for Bulk Units Generation -->
+    <div id="modal-bulk-units" class="modal">
+        <div class="modal-content modal-md">
+            <div class="modal-header">
+                <h3><i data-lucide="layers"></i> Generación Masiva de Departamentos</h3>
+                <span class="close-btn" onclick="closeModal('modal-bulk-units')">&times;</span>
+            </div>
+            <form id="form-bulk-units" class="form-layout" onsubmit="handleBulkUnitsSubmit(event)">
+                <div class="form-group">
+                    <label for="bulk-building-id">Edificio / Torre de Destino</label>
+                    <select id="bulk-building-id" required>
+                        <!-- Populated with buildings -->
+                    </select>
+                </div>
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="bulk-floors">Cantidad de Pisos</label>
+                        <input type="number" id="bulk-floors" min="1" max="50" value="5" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="bulk-units-per-floor">Deptos por Piso</label>
+                        <input type="number" id="bulk-units-per-floor" min="1" max="20" value="4" required>
+                    </div>
+                </div>
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="bulk-start-floor">Piso Inicial</label>
+                        <input type="number" id="bulk-start-floor" min="1" max="50" value="1" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="bulk-prefix">Prefijo Opcional</label>
+                        <input type="text" id="bulk-prefix" placeholder="Ej. T1- o dejar vacío para 101, 102...">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="bulk-aliquot-base">Alícuota Base Individual ($)</label>
+                    <input type="number" id="bulk-aliquot-base" step="0.01" min="0" placeholder="Heredar del edificio si está vacío">
+                </div>
+                <div style="background: rgba(99, 102, 241, 0.1); border: 1px solid rgba(99, 102, 241, 0.25); border-radius: 8px; padding: 12px; margin: 10px 0; font-size: 0.85rem; color: #c7d2fe;">
+                    <i data-lucide="info" class="icon-sm" style="display:inline-block;vertical-align:middle;margin-right:4px;"></i>
+                    Los departamentos existentes no serán sobrescritos. Se crearán únicamente las unidades nuevas con el formato estándar (ej. 101, 102... 504).
+                </div>
+                <div class="form-actions" style="display: flex; gap: 10px; margin-top: 15px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal('modal-bulk-units')">Cancelar</button>
+                    <button type="submit" class="btn btn-primary flex-1">Generar Departamentos</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal for Add/Edit Common Area -->
+    <div id="modal-add-common-area" class="modal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3 id="modal-common-area-title"><i data-lucide="calendar-days"></i> Configurar Área Comunal</h3>
+                <span class="close-btn" onclick="closeModal('modal-add-common-area')">&times;</span>
+            </div>
+            <form id="form-add-common-area" class="form-layout" onsubmit="handleCommonAreaSubmit(event)">
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="area-id">Código / ID</label>
+                        <input type="text" id="area-id" placeholder="Ej. SALON-EVENTOS, PISCINA" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="area-building-id">Ubicación / Torre</label>
+                        <select id="area-building-id">
+                            <option value="">🏢 Todo el Condominio (Común)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="area-name">Nombre del Espacio</label>
+                    <input type="text" id="area-name" placeholder="Ej. Sala Comunal, Zona BBQ, Cancha Multiuso" required>
+                </div>
+                <div class="form-group">
+                    <label for="area-description">Descripción del Espacio</label>
+                    <input type="text" id="area-description" placeholder="Breve detalle de instalaciones y equipamiento">
+                </div>
+                <div class="modal-form-grid-3col-equal">
+                    <div class="form-group">
+                        <label for="area-capacity">Aforo Máximo</label>
+                        <input type="number" id="area-capacity" min="1" max="500" value="30" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="area-rental-fee">Tarifa Alquiler ($)</label>
+                        <input type="number" id="area-rental-fee" step="0.01" min="0" value="0.00" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="area-deposit">Garantía ($)</label>
+                        <input type="number" id="area-deposit" step="0.01" min="0" value="0.00" required>
+                    </div>
+                </div>
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="area-opening">Hora Apertura</label>
+                        <input type="time" id="area-opening" value="08:00" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="area-closing">Hora Cierre</label>
+                        <input type="time" id="area-closing" value="22:00" required>
+                    </div>
+                </div>
+                <div style="display: flex; gap: 20px; align-items: center; margin: 10px 0;">
+                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 0.9rem;">
+                        <input type="checkbox" id="area-requires-approval" checked>
+                        <span>Requiere Aprobación de Administración</span>
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 0.9rem;">
+                        <input type="checkbox" id="area-allow-debtors">
+                        <span>Permitir a deudores (Desactivado = bloqueo por mora)</span>
+                    </label>
+                </div>
+                <div class="form-group">
+                    <label for="area-rules">Reglamento y Condiciones de Uso</label>
+                    <textarea id="area-rules" rows="3" placeholder="1. Cuidar instalaciones.\n2. Retirar basura.\n3. Moderar volumen."></textarea>
+                </div>
+                <div class="form-actions" style="display: flex; gap: 10px; margin-top: 15px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal('modal-add-common-area')">Cancelar</button>
+                    <button type="submit" class="btn btn-primary flex-1">Guardar Área Comunal</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal for Add Reservation -->
+    <div id="modal-add-reservation" class="modal">
+        <div class="modal-content modal-md">
+            <div class="modal-header">
+                <h3><i data-lucide="calendar-plus"></i> Solicitar Reserva de Área Comunal</h3>
+                <span class="close-btn" onclick="closeModal('modal-add-reservation')">&times;</span>
+            </div>
+            <form id="form-add-reservation" class="form-layout" onsubmit="handleReservationSubmit(event)">
+                <div class="form-group">
+                    <label for="res-area-id">Espacio a Reservar</label>
+                    <select id="res-area-id" onchange="onReservationAreaChange()" required>
+                        <!-- Populated with areas -->
+                    </select>
+                </div>
+                
+                <div class="form-group">
+                    <label for="res-unit-id">Departamento Solicitante</label>
+                    <select id="res-unit-id" onchange="checkReservationUnitDebt()" required>
+                        <!-- Populated with units -->
+                    </select>
+                </div>
+
+                <!-- Debtor Alert Banner -->
+                <div id="res-debtor-warning" style="display:none; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 8px; padding: 12px; margin: 10px 0; color: #fca5a5; font-size: 0.85rem;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <i data-lucide="alert-octagon" style="width:18px;height:18px;color:#ef4444;"></i>
+                        <span id="res-debtor-text">El departamento seleccionado registra una deuda pendiente. Regularice sus pagos para poder reservar.</span>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="res-date">Fecha del Evento</label>
+                    <input type="date" id="res-date" required>
+                </div>
+
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="res-start-time">Hora Inicio</label>
+                        <input type="time" id="res-start-time" value="10:00" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="res-end-time">Hora Fin</label>
+                        <input type="time" id="res-end-time" value="14:00" required>
+                    </div>
+                </div>
+
+                <div class="modal-form-grid-2col">
+                    <div class="form-group">
+                        <label for="res-guest-count">Nro. de Asistentes</label>
+                        <input type="number" id="res-guest-count" min="1" max="200" value="15" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="res-event-type">Tipo de Evento</label>
+                        <input type="text" id="res-event-type" placeholder="Ej. Cumpleaños, Reunión familiar" value="Reunión">
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="res-notes">Observaciones / Peticiones Especiales</label>
+                    <textarea id="res-notes" rows="2" placeholder="Requerimientos de mesas, sillas, o detalles..."></textarea>
+                </div>
+
+                <!-- Cost Summary Badge -->
+                <div id="res-cost-summary" style="background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-glass); border-radius: 8px; padding: 10px 14px; margin: 8px 0; font-size: 0.85rem; display: flex; justify-content: space-between;">
+                    <span>Tarifa de Uso: <strong id="res-fee-label" class="text-green">$0.00</strong></span>
+                    <span>Garantía: <strong id="res-deposit-label" class="text-purple">$0.00</strong></span>
+                </div>
+
+                <div class="form-actions" style="display: flex; gap: 10px; margin-top: 15px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal('modal-add-reservation')">Cancelar</button>
+                    <button type="submit" id="btn-submit-reservation" class="btn btn-primary flex-1">Confirmar Solicitud de Reserva</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal for Area Rules -->
+    <div id="modal-rules-common-area" class="modal">
+        <div class="modal-content modal-md">
+            <div class="modal-header">
+                <h3><i data-lucide="book-open"></i> <span id="rules-modal-title">Normas de Uso</span></h3>
+                <span class="close-btn" onclick="closeModal('modal-rules-common-area')">&times;</span>
+            </div>
+            <div style="padding: 15px 0;">
+                <p id="rules-modal-desc" style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 12px;"></p>
+                <div id="rules-modal-content" class="rules-content-box"></div>
+            </div>
+            <div class="form-actions">
+                <button type="button" class="btn btn-secondary btn-block" onclick="closeModal('modal-rules-common-area')">Entendido</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal for Reminders Preview & Batch Send -->
+    <div id="modal-reminders-preview" class="modal">
+        <div class="modal-content modal-xl">
+            <div class="modal-header">
+                <div class="flex-gap-sm">
+                    <h3><i data-lucide="send"></i> <span id="reminders-modal-title">Previsualización de Recordatorios</span></h3>
+                    <span id="reminders-count-badge" class="badge badge-purple">0 destinatarios</span>
+                </div>
+                <span class="close-btn" onclick="closeModal('modal-reminders-preview')">&times;</span>
+            </div>
+            <div style="padding: 15px 0;">
+                <p id="reminders-modal-desc" style="color: var(--text-muted); font-size: 0.88rem; margin-bottom: 12px;"></p>
+                <div class="table-responsive" style="max-height: 380px; overflow-y: auto;">
+                    <table class="table-detailed" id="table-reminders-preview">
+                        <thead>
+                            <tr>
+                                <th>Depto</th>
+                                <th>Destinatario</th>
+                                <th>Email</th>
+                                <th>Teléfono</th>
+                                <th class="text-right">Monto</th>
+                                <th>Mensaje / Asunto</th>
+                            </tr>
+                        </thead>
+                        <tbody id="reminders-preview-body">
+                            <!-- Injected dynamically -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; margin-top: 15px;">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modal-reminders-preview')">Cancelar</button>
+                <button type="button" class="btn btn-primary" id="btn-send-reminders-confirmed" onclick="executeSendReminders()">
+                    <i data-lucide="send" class="icon-sm"></i> Confirmar y Enviar Notificaciones
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal for Audit Event Details & Diff Inspection -->
+    <div id="modal-audit-diff" class="modal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <div class="flex-gap-sm">
+                    <h3><i data-lucide="shield-check"></i> <span id="audit-modal-title">Detalles del Evento de Auditoría</span></h3>
+                    <span id="audit-modal-action-badge" class="badge">ACTION</span>
+                </div>
+                <span class="close-btn" onclick="closeModal('modal-audit-diff')">&times;</span>
+            </div>
+            <div style="padding: 15px 0;">
+                <div class="audit-details-grid">
+                    <div><strong>Fecha / Hora:</strong> <span id="audit-detail-timestamp">-</span></div>
+                    <div><strong>Recurso & ID:</strong> <span id="audit-detail-resource">-</span></div>
+                    <div><strong>Usuario & Rol:</strong> <span id="audit-detail-user">-</span></div>
+                    <div><strong>Dirección IP:</strong> <span id="audit-detail-ip">-</span></div>
+                </div>
+                <div style="margin-bottom: 15px;">
+                    <label style="font-weight: 600; font-size: 0.88rem; color: var(--text-muted); display: block; margin-bottom: 5px;">Descripción del Evento:</label>
+                    <div id="audit-detail-desc" style="padding: 10px; background: rgba(0,0,0,0.25); border-radius: 6px; font-size: 0.88rem;">-</div>
+                </div>
+                <div id="audit-diff-container" class="grid-2col">
+                    <div>
+                        <label style="font-weight: 600; font-size: 0.85rem; color: #f87171; display: block; margin-bottom: 5px;">Estado Previo (Before):</label>
+                        <pre id="audit-detail-before" style="max-height: 220px; overflow-y: auto; background: rgba(0,0,0,0.4); border: 1px solid rgba(239,68,68,0.2); padding: 10px; border-radius: 6px; font-size: 0.8rem; font-family: monospace; white-space: pre-wrap; color: #fca5a5;">(Sin datos previos)</pre>
+                    </div>
+                    <div>
+                        <label style="font-weight: 600; font-size: 0.85rem; color: #34d399; display: block; margin-bottom: 5px;">Estado Posterior (After):</label>
+                        <pre id="audit-detail-after" style="max-height: 220px; overflow-y: auto; background: rgba(0,0,0,0.4); border: 1px solid rgba(16,185,129,0.2); padding: 10px; border-radius: 6px; font-size: 0.8rem; font-family: monospace; white-space: pre-wrap; color: #86efac;">(Sin datos posteriores)</pre>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: flex-end; margin-top: 15px;">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modal-audit-diff')">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Confirmar Envío de Recibo tras Conciliación -->
+    <div id="modal-confirm-send-receipt" class="modal">
+        <div class="modal-content" style="max-width: 440px;">
+            <div class="modal-header">
+                <h3><i data-lucide="send" class="icon-sm text-primary"></i> Conciliación Exitosa</h3>
+                <button type="button" class="close-btn" onclick="closeModal('modal-confirm-send-receipt')">&times;</button>
+            </div>
+            <div class="modal-body" style="padding: 12px 0;">
+                <p id="confirm-send-receipt-msg" style="font-size: 0.92rem; color: var(--text-primary); line-height: 1.45; margin-bottom: 12px;">
+                    El recibo PDF oficial ha sido generado correctamente. ¿Deseas enviarlo ahora al residente por Correo y WhatsApp?
+                </p>
+                <div style="display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--bg-input); border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);">
+                    <i data-lucide="file-text" class="icon-sm text-primary"></i>
+                    <span style="font-size: 0.84rem; color: var(--text-secondary); flex: 1;">Puedes revisar el comprobante antes de enviarlo.</span>
+                    <a id="confirm-send-receipt-preview" href="#" target="_blank" class="btn btn-secondary-sm" style="text-decoration: none;">
+                        <i data-lucide="eye"></i> Ver PDF
+                    </a>
+                </div>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px;">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modal-confirm-send-receipt')">No, solo guardar</button>
+                <button type="button" class="btn btn-primary" id="btn-confirm-send-receipt-yes">
+                    <i data-lucide="send"></i> Sí, enviar recibo
+                </button>
+            </div>
+        </div>
+    </div>
+
     <!-- JS File -->
-    <script src="/static/app.js?v=9.6"></script>
+    <script src="/static/app.js?v=3.9"></script>
 </body>
 </html>

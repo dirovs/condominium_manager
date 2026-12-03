@@ -3,7 +3,7 @@ import csv
 import io
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Request, Depends, UploadFile, File, Response
+from fastapi import APIRouter, HTTPException, Request, Depends, UploadFile, File, Form, Response
 from fastapi.responses import FileResponse
 from sqlmodel import Session, select
 
@@ -81,6 +81,7 @@ def update_aliquot(id: str, req: AliquotUpdate):
             raise HTTPException(status_code=404, detail="Alícuota no encontrada.")
 
         is_paid = (aliquot.get("status") == "Pagado")
+        prev_payment_date = str(aliquot.get("payment_date") or "").strip()
 
         # 1. Update amount if provided
         if req.amount is not None:
@@ -97,15 +98,38 @@ def update_aliquot(id: str, req: AliquotUpdate):
                     session.commit()
             sm.sync()
 
-        # 2. Update late fee if provided
-        if req.late_fee is not None:
-            aliquot["late_fee"] = float(req.late_fee)
+        # 2. Update payment_date & late fee (and automatically remove fine if new payment_date has no late fee)
+        effective_late_fee = req.late_fee
+        if req.payment_date is not None:
+            new_pay_date = str(req.payment_date).strip()
+            aliquot["payment_date"] = new_pay_date
+            if new_pay_date:
+                calc_fee = sm.check_late_fee(new_pay_date, aliquot.get("month"), aliquot.get("year"))
+                if calc_fee == 0.0 and (new_pay_date != prev_payment_date or effective_late_fee is None):
+                    effective_late_fee = 0.0
+                elif effective_late_fee is None:
+                    effective_late_fee = calc_fee
+
             with Session(sm.engine) as session:
                 db_a = session.exec(select(Aliquot).where(Aliquot.id == id)).first()
                 if db_a:
-                    db_a.late_fee = float(req.late_fee)
+                    db_a.payment_date = new_pay_date
                     session.add(db_a)
                     session.commit()
+
+        if effective_late_fee is not None:
+            aliquot["late_fee"] = float(effective_late_fee)
+            with Session(sm.engine) as session:
+                db_a = session.exec(select(Aliquot).where(Aliquot.id == id)).first()
+                if db_a:
+                    db_a.late_fee = float(effective_late_fee)
+                    session.add(db_a)
+                    session.commit()
+            if float(effective_late_fee) <= 0.0:
+                sm.remove_aliquot_fine(aliquot.get("unit"), aliquot.get("month"), aliquot.get("year"))
+            sm.sync()
+        elif float(aliquot.get("late_fee") or 0.0) <= 0.0 and aliquot.get("payment_date"):
+            sm.remove_aliquot_fine(aliquot.get("unit"), aliquot.get("month"), aliquot.get("year"))
             sm.sync()
 
         # 3. Update reference if provided
@@ -133,7 +157,7 @@ def update_aliquot(id: str, req: AliquotUpdate):
                     amount=pay_amt,
                     reference=new_ref,
                     payment_date=pay_date,
-                    late_fee=req.late_fee,
+                    late_fee=effective_late_fee,
                     reset_existing=True
                 )
                 aliquot = rec_res["aliquot"]
@@ -235,7 +259,8 @@ def delete_aliquot(id: str, request: Request):
 @router.post("/api/aliquots/{id}/upload-receipt")
 async def upload_receipt_for_aliquot(
     id: str,
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    amount: Optional[float] = Form(None)
 ):
     sm = get_sm()
     save_structured_receipt = get_save_structured_receipt()
@@ -329,7 +354,9 @@ async def upload_receipt_for_aliquot(
                 break
 
     extracted_amount, extracted_reference, extracted_date = ReceiptProcessor.parse_bank_receipt_text(file_text)
-    if not extracted_amount:
+    if amount is not None and float(amount) > 0:
+        extracted_amount = float(amount)
+    elif not extracted_amount:
         extracted_amount = float(aliquot.get("amount") or next(u["aliquot_base"] for u in sm.data["units"] if u["id"] == unit_id))
     if not extracted_reference:
         extracted_reference = f"REF-{int(datetime.now().timestamp())}"
@@ -388,24 +415,12 @@ async def upload_receipt_for_aliquot(
             sm=sm
         )
 
-        try:
-            NotificationManager.send_receipt_notifications(
-                sm=sm,
-                unit_id=unit_id,
-                receipt_pdf_path=dest_pdf,
-                receipt_no=receipt_no,
-                resident_name=recipient_name,
-                concept=concept,
-                amount=rec_result["aliquot_paid"] + rec_result["late_fee_paid"] + rec_result.get("abono_deuda", 0.0) + rec_result.get("pago_extra", 0.0),
-                payment_date=payment_date,
-                reference=extracted_reference
-            )
-        except Exception as e:
-            print(f"Error sending notifications: {e}")
-
         return {
             "status": "success",
             "message": f"¡Comprobante procesado y conciliado con el banco para el Depto {unit_id} ({month}/{year})!",
+            "item_id": aliquot["id"],
+            "item_type": "aliquot",
+            "unit_id": unit_id,
             "details": {
                 "tipo": "Alícuota Ordinaria",
                 "mes": f"{month} / {year}",
@@ -426,6 +441,7 @@ async def upload_receipt_for_aliquot(
         aliquot["payment_date"] = payment_date
         aliquot["late_fee"] = late_fee
         aliquot["comprobante_url"] = relative_url
+        aliquot["voucher_amount"] = extracted_amount
         sm.sync()
 
         return {
@@ -451,11 +467,13 @@ def export_aliquots_csv():
     sm = get_sm()
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["ID", "Unidad", "Mes", "Año", "Monto", "Multa", "Fecha Pago", "Referencia", "Estado", "Abono Deuda", "Saldo Deuda"])
-    for a in sm.data["aliquots"]:
+    writer.writerow(["ID", "Unidad", "Propietario", "Inquilino", "Mes", "Año", "Monto", "Multa", "Fecha Pago", "Referencia", "Estado", "Abono Deuda", "Saldo Deuda"])
+    for a in sm.get_aliquots_with_details():
         writer.writerow([
             a.get("id"),
             a.get("unit"),
+            a.get("owner", ""),
+            a.get("tenant", ""),
             a.get("month"),
             a.get("year"),
             a.get("amount"),
@@ -539,6 +557,8 @@ def get_receipt_pdf_by_type(
         resident_name = charge.get("paid_by") or charge.get("owner_name") or sm.get_receipt_recipient_name(charge.get("unit"))
         concept = f"{charge.get('type', 'Cargo')}: {charge.get('description', '') or charge.get('concept', '')}"
         paid_amount = float(charge.get("paid_amount") or charge.get("amount") or 0.0)
+        remaining_debt = float(charge.get("amount", 0.0) or 0.0)
+        is_partial = (charge.get("status") != "Pagado" and remaining_debt > 0)
         ref = charge.get("reference") or "Comprobante de Pago"
         pdate = charge.get("payment_date") or datetime.now().strftime("%Y-%m-%d")
 
@@ -548,13 +568,15 @@ def get_receipt_pdf_by_type(
             resident_name=resident_name,
             unit=str(charge.get("unit")),
             concept=concept,
-            amount=paid_amount,
+            amount=0.0 if is_partial else paid_amount,
             late_fee=0.0,
             reference=ref,
             payment_date=pdate,
             condo_name=sm.config.get("condo_name"),
             condo_address=sm.config.get("condo_address"),
             condo_ruc=sm.config.get("condo_ruc"),
+            abono_deuda=paid_amount if is_partial else 0.0,
+            saldo_deuda=remaining_debt if is_partial else 0.0,
             sm=sm
         )
         return FileResponse(dest_pdf, media_type="application/pdf", filename=f"recibo_charge_{charge['id']}.pdf")

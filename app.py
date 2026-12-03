@@ -119,6 +119,10 @@ async def role_access_middleware(request: Request, call_next):
             token = auth_header.split(" ", 1)[1].strip()
         elif "token" in request.query_params:
             token = request.query_params.get("token", "").strip()
+        elif "access_token" in request.cookies:
+            token = request.cookies.get("access_token", "").strip()
+        elif "token" in request.cookies:
+            token = request.cookies.get("token", "").strip()
 
         user = None
         if token:
@@ -164,12 +168,14 @@ async def role_access_middleware(request: Request, call_next):
             "/api/upload-receipt",
             "/api/whatsapp/webhook",
             "/api/whatsapp/meta-webhook",
-            "/api/receipts/resend"
+            "/api/receipts/resend",
+            "/api/common-areas/reservations"
         ]
         is_aliquot_upload = path.startswith("/api/aliquots/") and path.endswith("/upload-receipt")
+        is_reservation_cancel = path.startswith("/api/common-areas/reservations/") and method == "DELETE"
 
         if method in ["POST", "PUT", "DELETE", "PATCH"]:
-            if path not in allowed_mutations and not is_aliquot_upload:
+            if path not in allowed_mutations and not is_aliquot_upload and not is_reservation_cancel:
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Acceso denegado. Los inquilinos o propietarios no tienen permisos para realizar modificaciones administrativas en gastos, finanzas o configuración."}
@@ -188,7 +194,12 @@ from routers import (
     reports,
     units,
     settings,
-    whatsapp
+    whatsapp,
+    buildings,
+    common_areas,
+    treasury,
+    notifications,
+    audit
 )
 
 # Register all modular routers
@@ -201,6 +212,11 @@ app.include_router(reports.router)
 app.include_router(units.router)
 app.include_router(settings.router)
 app.include_router(whatsapp.router)
+app.include_router(buildings.router)
+app.include_router(common_areas.router)
+app.include_router(treasury.router)
+app.include_router(notifications.router)
+app.include_router(audit.router)
 
 # Mount static files
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

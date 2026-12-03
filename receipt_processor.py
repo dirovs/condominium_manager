@@ -86,6 +86,14 @@ class ReceiptProcessor:
                     data["month"] = m.capitalize()
                     break
 
+        # Match amount if specified in message
+        amount_match = re.search(r'(?:Monto|Valor|Monto\s*Pagado):\s*\$?([0-9]+(?:[\.,][0-9]{1,2})?)', text, re.IGNORECASE)
+        if amount_match:
+            try:
+                data["amount"] = float(amount_match.group(1).replace(",", "."))
+            except ValueError:
+                pass
+
         return data
 
     @staticmethod
@@ -542,40 +550,7 @@ class ReceiptProcessor:
 
         total = subtotal + late_fee
 
-        # Add totals rows
-        detail_data.extend([
-            ["", "", Paragraph("SUBTOTAL:", table_style_total_label), Paragraph(f"${subtotal:.2f}", table_style_total_label)],
-            ["", "", Paragraph("MULTA APLICADA:", table_style_total_label), Paragraph(f"${late_fee:.2f}", table_style_total_label)],
-            ["", "", Paragraph("TOTAL RECIBIDO:", table_style_total_label), Paragraph(f"${total:.2f}", table_style_total_val)]
-        ])
-
-        # Add outstanding debt remaining row if any
-        if saldo_deuda > 0:
-            detail_data.append([
-                "", "",
-                Paragraph("SALDO RESTANTE DE DEUDA:", ParagraphStyle('TTL_Red', parent=table_style_total_label, textColor=colors.HexColor('#DC2626'))),
-                Paragraph(f"${saldo_deuda:.2f}", ParagraphStyle('TTV_Red', parent=table_style_total_val, textColor=colors.HexColor('#DC2626')))
-            ])
-
-        col_widths = [4.0*inch, 1.0*inch, 1.25*inch, 1.25*inch]
-        detail_table = Table(detail_data, colWidths=col_widths)
-
-        t_style = [
-            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1E293B')), # Dark grey header
-            ('ALIGN', (0,0), (-1,0), 'LEFT'),
-            ('ALIGN', (2,1), (3,-1), 'RIGHT'),
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-            ('TOPPADDING', (0,0), (-1,-1), 8),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 8),
-            ('LINEBELOW', (0,1), (-1,-2), 0.5, colors.HexColor('#E2E8F0')),
-            ('LINEBELOW', (2,-3), (3,-1), 0.5, colors.HexColor('#E2E8F0')),
-            ('LINEBELOW', (2,-1), (3,-1), 1.5, colors.HexColor('#2563EB')),
-        ]
-        detail_table.setStyle(TableStyle(t_style))
-        story.append(detail_table)
-        story.append(Spacer(1, 15))
-
-        # 4. Estado de Cuenta / Detalle de Deuda Pendiente
+        # Calculate unified outstanding debt & details BEFORE building totals row
         debt_details = []
         unit_total_debt = 0.0
 
@@ -614,6 +589,42 @@ class ReceiptProcessor:
             if not debt_details:
                 debt_details = [f"Saldo pendiente tras el pago actual: ${saldo_deuda:.2f}"]
 
+        effective_saldo_deuda = unit_total_debt if unit_total_debt > 0.001 else float(saldo_deuda or 0.0)
+
+        # Add totals rows
+        detail_data.extend([
+            ["", "", Paragraph("SUBTOTAL:", table_style_total_label), Paragraph(f"${subtotal:.2f}", table_style_total_label)],
+            ["", "", Paragraph("MULTA APLICADA:", table_style_total_label), Paragraph(f"${late_fee:.2f}", table_style_total_label)],
+            ["", "", Paragraph("TOTAL RECIBIDO:", table_style_total_label), Paragraph(f"${total:.2f}", table_style_total_val)]
+        ])
+
+        # Add outstanding debt remaining row if any (always matches TOTAL DEUDA PENDIENTE)
+        if effective_saldo_deuda > 0.001:
+            detail_data.append([
+                "", "",
+                Paragraph("SALDO RESTANTE DE DEUDA:", ParagraphStyle('TTL_Red', parent=table_style_total_label, textColor=colors.HexColor('#DC2626'))),
+                Paragraph(f"${effective_saldo_deuda:.2f}", ParagraphStyle('TTV_Red', parent=table_style_total_val, textColor=colors.HexColor('#DC2626')))
+            ])
+
+        col_widths = [4.0*inch, 1.0*inch, 1.25*inch, 1.25*inch]
+        detail_table = Table(detail_data, colWidths=col_widths)
+
+        t_style = [
+            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1E293B')), # Dark grey header
+            ('ALIGN', (0,0), (-1,0), 'LEFT'),
+            ('ALIGN', (2,1), (3,-1), 'RIGHT'),
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ('TOPPADDING', (0,0), (-1,-1), 8),
+            ('BOTTOMPADDING', (0,0), (-1,-1), 8),
+            ('LINEBELOW', (0,1), (-1,-2), 0.5, colors.HexColor('#E2E8F0')),
+            ('LINEBELOW', (2,-3), (3,-1), 0.5, colors.HexColor('#E2E8F0')),
+            ('LINEBELOW', (2,-1), (3,-1), 1.5, colors.HexColor('#2563EB')),
+        ]
+        detail_table.setStyle(TableStyle(t_style))
+        story.append(detail_table)
+        story.append(Spacer(1, 15))
+
+        # 4. Estado de Cuenta / Detalle de Deuda Pendiente
         if unit_total_debt > 0.001 or debt_details:
             debt_box_rows = [
                 [Paragraph("<b>ESTADO DE CUENTA: DEUDA PENDIENTE REGISTRADA</b>", ParagraphStyle('DebtHead', parent=styles['Normal'], fontSize=9, fontName='Helvetica-Bold', textColor=colors.HexColor('#991B1B')))],
@@ -673,6 +684,52 @@ class ReceiptProcessor:
         return dest_path
 
 class BankStatementParser:
+    @staticmethod
+    def detect_bank_format(file_path, file_ext, sample_text=""):
+        """
+        Detects the issuing Ecuadorian financial institution based on file content, signatures, and headers.
+        """
+        text_to_check = str(sample_text or "").lower()
+        if not text_to_check and os.path.exists(file_path):
+            try:
+                if file_ext.lower() in [".csv", ".txt", ".tsv"]:
+                    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                        text_to_check = f.read(4096).lower()
+                elif file_ext.lower() == ".xlsx":
+                    try:
+                        import openpyxl
+                        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+                        sheet = wb.active
+                        sample_vals = []
+                        for r in sheet.iter_rows(max_row=15, values_only=True):
+                            sample_vals.extend([str(c) for c in r if c is not None])
+                        text_to_check = " ".join(sample_vals).lower()
+                    except Exception:
+                        pass
+                elif file_ext.lower() == ".pdf":
+                    text_to_check = ReceiptProcessor.extract_text_from_pdf(file_path)[:4096].lower()
+            except Exception:
+                pass
+
+        if any(k in text_to_check for k in ["pichincha", "banco pichincha", "f. valor", "saldo contable", "deuna"]):
+            return "Banco Pichincha"
+        elif any(k in text_to_check for k in ["guayaquil", "banco de guayaquil", "banco guayaquil", "no. comprobante"]):
+            return "Banco Guayaquil"
+        elif any(k in text_to_check for k in ["produbanco", "promerica", "grupo promerica"]):
+            return "Produbanco (Grupo Promerica)"
+        elif any(k in text_to_check for k in ["pacifico", "banco del pacífico", "banco pacifico"]):
+            return "Banco del Pacífico"
+        elif any(k in text_to_check for k in ["internacional", "banco internacional"]):
+            return "Banco Internacional"
+        elif any(k in text_to_check for k in ["austro", "banco del austro"]):
+            return "Banco del Austro"
+        elif any(k in text_to_check for k in ["bolivariano", "banco bolivariano"]):
+            return "Banco Bolivariano"
+        elif any(k in text_to_check for k in ["cooperativa", "coop.", "jep", "policía nacional", "alianza del valle", "mutualista"]):
+            return "Cooperativa de Ahorro y Crédito"
+
+        return "Extracto Bancario Estándar (Ecuador)"
+
     @staticmethod
     def clean_amount(val_str):
         if val_str is None:
@@ -868,8 +925,8 @@ class BankStatementParser:
             except Exception as e:
                 print(f"Error parsing XLSX statement: {e}")
 
-        # 2. CSV Parser
-        elif file_ext == ".csv":
+        # 2. CSV / TXT / TSV Parser
+        elif file_ext in [".csv", ".txt", ".tsv"]:
             try:
                 with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
@@ -878,9 +935,15 @@ class BankStatementParser:
                 if not lines:
                     return []
 
+                # Smart delimiter detection
                 sep = ","
-                if ";" in lines[0] and lines[0].count(";") > lines[0].count(","):
+                first_few_lines = "\n".join(lines[:10])
+                if "\t" in first_few_lines and first_few_lines.count("\t") >= first_few_lines.count(","):
+                    sep = "\t"
+                elif ";" in first_few_lines and first_few_lines.count(";") >= first_few_lines.count(","):
                     sep = ";"
+                elif "|" in first_few_lines and first_few_lines.count("|") >= first_few_lines.count(","):
+                    sep = "|"
 
                 reader = csv.reader(lines, delimiter=sep)
                 rows = list(reader)
@@ -888,10 +951,11 @@ class BankStatementParser:
                 header_row_idx = None
                 col_mapping = {}
 
-                for idx, r in enumerate(rows[:10]):
+                # Look up to first 25 rows for header (accommodating bank metadata headers)
+                for idx, r in enumerate(rows[:25]):
                     row_vals = [val.strip().lower() for val in r]
-                    has_date = any(k in row_vals for k in ["fecha", "date", "f. valor", "f.valor", "f. proceso", "f.proceso"])
-                    has_amount = any(k in row_vals for k in ["monto", "valor", "depósito", "deposito", "abono", "crédito", "credito", "cantidad", "amount", "value"])
+                    has_date = any(k in row_vals for k in ["fecha", "date", "f. valor", "f.valor", "f. proceso", "f.proceso", "fecha valor", "fecha proceso", "fec. valor"])
+                    has_amount = any(k in row_vals for k in ["monto", "valor", "depósito", "deposito", "abono", "crédito", "credito", "cantidad", "amount", "value", "créditos", "creditos"])
                     if has_date and has_amount:
                         header_row_idx = idx
                         for col_idx, val in enumerate(row_vals):
@@ -1466,6 +1530,8 @@ class FinancialReportPDFGenerator:
             f_parts.append(f"Depto: {filters.get('unit')}")
         if filters.get("category") and filters.get("category") != "all":
             f_parts.append(f"Cat: {filters.get('category')}")
+        if filters.get("search"):
+            f_parts.append(f"Búsqueda: {filters.get('search')}")
         filters_str = " | ".join(f_parts) if f_parts else "Todos los registros"
 
         kpis_list = [
@@ -1620,6 +1686,8 @@ class FinancialReportPDFGenerator:
             f_parts.append(f"Deuda Min: {currency}{filters.get('min_debt')}")
         if filters.get("status_filter") and filters.get("status_filter") != "all":
             f_parts.append(f"Estado: {filters.get('status_filter')}")
+        if filters.get("search"):
+            f_parts.append(f"Búsqueda: {filters.get('search')}")
         filters_str = " | ".join(f_parts) if f_parts else "Todas las unidades"
 
         kpis_list = [
@@ -1643,8 +1711,8 @@ class FinancialReportPDFGenerator:
         td_r_bold = ParagraphStyle('TDRBold', fontName='Helvetica-Bold', fontSize=7.5, leading=9, textColor=colors.HexColor('#0F172A'), alignment=2)
         td_red = ParagraphStyle('TDRed', fontName='Helvetica-Bold', fontSize=7.5, leading=9, textColor=colors.HexColor('#DC2626'), alignment=2)
 
-        headers = ["DEPTO", "PROPIETARIO", "CONTACTO", "PERÍODOS PENDIENTES", "ALÍCUOTAS", "MULTAS", "EXTRAS", "DEUDA TOTAL", "ESTADO"]
-        col_widths = [0.7*inch, 1.8*inch, 1.3*inch, 2.3*inch, 0.8*inch, 0.7*inch, 0.7*inch, 0.9*inch, 0.8*inch]
+        headers = ["DEPTO", "PROPIETARIO / INQUILINO", "CONTACTO", "PERÍODOS PENDIENTES", "ALÍCUOTAS", "MULTAS", "EXTRAS", "DETALLE CARGOS EXTRAS", "DEUDA TOTAL", "ESTADO"]
+        col_widths = [0.6*inch, 1.5*inch, 1.1*inch, 1.5*inch, 0.65*inch, 0.55*inch, 0.55*inch, 1.7*inch, 0.75*inch, 0.85*inch]
 
         table_data = [[
             Paragraph(headers[0], th_style),
@@ -1654,29 +1722,35 @@ class FinancialReportPDFGenerator:
             Paragraph(headers[4], th_r_style),
             Paragraph(headers[5], th_r_style),
             Paragraph(headers[6], th_r_style),
-            Paragraph(headers[7], th_r_style),
-            Paragraph(headers[8], th_style)
+            Paragraph(headers[7], th_style),
+            Paragraph(headers[8], th_r_style),
+            Paragraph(headers[9], th_style)
         ]]
 
         for r in report_data.get("rows", []):
+            owner_p = f"<b>{r.get('owner') or '-'}</b>"
+            if r.get('tenant'):
+                owner_p += f"<br/><font color='#475569'>Inq: {r.get('tenant')}</font>"
+
             contact_str = f"{r.get('phone', '')}<br/>{r.get('email', '')}" if r.get('phone') != '-' or r.get('email') != '-' else "-"
             total_d = r.get('total_debt', 0.0)
             tot_style = td_red if total_d > 0.01 else td_r_bold
 
             table_data.append([
                 Paragraph(str(r.get("unit") or "-"), td_bold),
-                Paragraph(str(r.get("owner") or "-"), td_style),
+                Paragraph(owner_p, td_style),
                 Paragraph(contact_str, td_style),
                 Paragraph(str(r.get("periods_str") or "-"), td_style),
                 Paragraph(f"{currency}{r.get('aliquots_debt', 0.0):.2f}", td_r),
                 Paragraph(f"{currency}{r.get('late_fees', 0.0):.2f}", td_r),
                 Paragraph(f"{currency}{r.get('charges_debt', 0.0):.2f}", td_r),
+                Paragraph(str(r.get("charges_str") or "-"), td_style),
                 Paragraph(f"{currency}{total_d:.2f}", tot_style),
                 Paragraph(str(r.get("morosity_level") or "-"), td_style)
             ])
 
         if len(table_data) == 1:
-            table_data.append([Paragraph("No se encontraron registros de deudores.", td_style), "", "", "", "", "", "", "", ""])
+            table_data.append([Paragraph("No se encontraron registros de deudores.", td_style), "", "", "", "", "", "", "", "", ""])
         else:
             tot_al = sum(r.get("aliquots_debt", 0.0) for r in report_data.get("rows", []))
             tot_fees = sum(r.get("late_fees", 0.0) for r in report_data.get("rows", []))
@@ -1687,6 +1761,7 @@ class FinancialReportPDFGenerator:
                 Paragraph(f"<b>{currency}{tot_al:,.2f}</b>", td_r_bold),
                 Paragraph(f"<b>{currency}{tot_fees:,.2f}</b>", td_r_bold),
                 Paragraph(f"<b>{currency}{tot_chg:,.2f}</b>", td_r_bold),
+                "",
                 Paragraph(f"<b>{currency}{tot_sum:,.2f}</b>", td_red),
                 ""
             ])
@@ -1739,6 +1814,8 @@ class FinancialReportPDFGenerator:
             f_parts.append(f"Período: {filters.get('start_date', 'Inicio')} al {filters.get('end_date', 'Fin')}")
         if filters.get("record_type") and filters.get("record_type") != "all":
             f_parts.append(f"Tipo: {filters.get('record_type')}")
+        if filters.get("search"):
+            f_parts.append(f"Búsqueda: {filters.get('search')}")
         filters_str = " | ".join(f_parts) if f_parts else "Todos los comprobantes y movimientos pendientes"
 
         kpis_list = [
@@ -1960,6 +2037,8 @@ class FinancialReportExcelGenerator:
             f_parts.append(f"Depto: {filters.get('unit')}")
         if filters.get("category") and filters.get("category") != "all":
             f_parts.append(f"Cat: {filters.get('category')}")
+        if filters.get("search"):
+            f_parts.append(f"Búsqueda: {filters.get('search')}")
         filters_str = " | ".join(f_parts) if f_parts else "Todos los registros"
 
         wb, ws = FinancialReportExcelGenerator._create_base_workbook("Reporte de Recaudación y Pagos", condo_name, filters_str, condo_address=condo_address, condo_ruc=condo_ruc)
@@ -2028,22 +2107,26 @@ class FinancialReportExcelGenerator:
             f_parts.append(f"Deuda Min: {currency}{filters.get('min_debt')}")
         if filters.get("status_filter") and filters.get("status_filter") != "all":
             f_parts.append(f"Estado: {filters.get('status_filter')}")
+        if filters.get("search"):
+            f_parts.append(f"Búsqueda: {filters.get('search')}")
         filters_str = " | ".join(f_parts) if f_parts else "Todas las unidades"
 
         wb, ws = FinancialReportExcelGenerator._create_base_workbook("Reporte de Deudores y Cartera Vencida", condo_name, filters_str, condo_address=condo_address, condo_ruc=condo_ruc)
 
-        headers = ["Depto", "Propietario", "Teléfono", "Email", "Períodos Pendientes", "Alícuotas Impagas ($)", "Multas ($)", "Cargos Extras ($)", "Deuda Total ($)", "Estado Morosidad"]
+        headers = ["Depto", "Propietario", "Inquilino", "Teléfono", "Email", "Períodos Pendientes", "Alícuotas Impagas ($)", "Multas ($)", "Cargos Extras ($)", "Detalle Cargos Extras", "Deuda Total ($)", "Estado Morosidad"]
         data_rows = []
         for r in report_data.get("rows", []):
             data_rows.append([
                 r.get("unit") or "-",
                 r.get("owner") or "-",
+                r.get("tenant") or "-",
                 r.get("phone") or "-",
                 r.get("email") or "-",
                 r.get("periods_str") or "-",
                 float(r.get("aliquots_debt", 0.0) or 0.0),
                 float(r.get("late_fees", 0.0) or 0.0),
                 float(r.get("charges_debt", 0.0) or 0.0),
+                r.get("charges_str") or "-",
                 float(r.get("total_debt", 0.0) or 0.0),
                 r.get("morosity_level") or "-"
             ])
@@ -2052,11 +2135,11 @@ class FinancialReportExcelGenerator:
         tot_fee = sum(r.get("late_fees", 0.0) for r in report_data.get("rows", []))
         tot_chg = sum(r.get("charges_debt", 0.0) for r in report_data.get("rows", []))
         tot_sum = sum(r.get("total_debt", 0.0) for r in report_data.get("rows", []))
-        totals_row = ["TOTALES:", "", "", "", "", tot_al, tot_fee, tot_chg, tot_sum, ""]
+        totals_row = ["TOTALES:", "", "", "", "", "", tot_al, tot_fee, tot_chg, "", tot_sum, ""]
 
         FinancialReportExcelGenerator._style_table(
             ws, start_row=6, headers=headers, data_rows=data_rows, totals_row=totals_row,
-            currency_cols=[6, 7, 8, 9], date_cols=[], center_cols=[1, 10]
+            currency_cols=[7, 8, 9, 11], date_cols=[], center_cols=[1, 12]
         )
 
         wb.save(dest_path)
@@ -2080,6 +2163,8 @@ class FinancialReportExcelGenerator:
             f_parts.append(f"Período: {filters.get('start_date', 'Inicio')} al {filters.get('end_date', 'Fin')}")
         if filters.get("record_type") and filters.get("record_type") != "all":
             f_parts.append(f"Tipo: {filters.get('record_type')}")
+        if filters.get("search"):
+            f_parts.append(f"Búsqueda: {filters.get('search')}")
         filters_str = " | ".join(f_parts) if f_parts else "Todos los pendientes"
 
         wb, ws = FinancialReportExcelGenerator._create_base_workbook("Reporte de Comprobantes Sin Conciliar", condo_name, filters_str, condo_address=condo_address, condo_ruc=condo_ruc)

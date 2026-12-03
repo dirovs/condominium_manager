@@ -157,7 +157,11 @@ async def get_current_user(
     if auth and auth.credentials:
         token = auth.credentials
     elif request:
-        token = request.query_params.get("token")
+        token = (
+            request.query_params.get("token")
+            or request.cookies.get("access_token")
+            or request.cookies.get("token")
+        )
         if not token:
             auth_header = request.headers.get("Authorization", "")
             if auth_header.startswith("Bearer "):

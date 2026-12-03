@@ -1,10 +1,12 @@
 import json
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from security import require_admin, get_current_user
 from schemas import SettingsUpdate, InitialBalanceUpdate, EmailTestRequest
 from notifications import send_smtp_email, build_smtp_message
+from services.audit_service import AuditService
+from services.backup_service import BackupService
 
 router = APIRouter(tags=["Settings & Initial Balances"])
 
@@ -42,7 +44,11 @@ def get_settings(current_user: Optional[dict] = Depends(get_current_user)):
     return cfg
 
 @router.post("/api/settings")
-def update_settings(settings: SettingsUpdate, current_user: dict = Depends(require_admin)):
+def update_settings(
+    settings: SettingsUpdate,
+    request: Request = None,
+    current_user: dict = Depends(require_admin)
+):
     sm = get_sm()
     try:
         if settings.google_credentials_json and settings.google_credentials_json != "******":
@@ -51,7 +57,8 @@ def update_settings(settings: SettingsUpdate, current_user: dict = Depends(requi
         raise HTTPException(status_code=400, detail="Invalid Google Credentials JSON format.")
 
     try:
-        return sm.update_settings(
+        old_cfg = {k: sm.config.get(k) for k in ["condo_name", "late_fee_day", "late_fee_amount", "reserve_fund_percentage", "app_mode"]}
+        res = sm.update_settings(
             spreadsheet_id=settings.spreadsheet_id,
             google_credentials_json=settings.google_credentials_json,
             use_google_sheets=settings.use_google_sheets,
@@ -59,6 +66,7 @@ def update_settings(settings: SettingsUpdate, current_user: dict = Depends(requi
             late_fee_amount=settings.late_fee_amount,
             initial_bank_balance=settings.initial_bank_balance,
             default_aliquot_base=settings.default_aliquot_base,
+            reserve_fund_percentage=settings.reserve_fund_percentage,
             smtp_host=settings.smtp_host,
             smtp_port=settings.smtp_port,
             smtp_user=settings.smtp_user,
@@ -88,6 +96,18 @@ def update_settings(settings: SettingsUpdate, current_user: dict = Depends(requi
             db_name=settings.db_name,
             db_custom_url=settings.db_custom_url
         )
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="UPDATE",
+            resource_type="settings",
+            resource_id="system_configs",
+            details="Configuración general del condominio actualizada",
+            before_state=old_cfg,
+            after_state={"condo_name": settings.condo_name, "late_fee_day": settings.late_fee_day, "reserve_fund_percentage": settings.reserve_fund_percentage},
+            user_override=current_user
+        )
+        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -212,16 +232,66 @@ def get_initial_balances():
 @router.post("/api/initial-balances")
 def update_initial_balances(
     req: InitialBalanceUpdate,
+    request: Request = None,
     current_user: dict = Depends(require_admin)
 ):
     sm = get_sm()
     try:
-        return sm.update_initial_balances(
+        old_bal = dict(sm.data.get("initial_balances", {}))
+        res = sm.update_initial_balances(
             initial_bank_balance=req.initial_bank_balance,
             initial_reserve_fund=req.initial_reserve_fund,
             cut_off_date=req.cut_off_date,
             description=req.description,
             notes=req.notes
         )
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="UPDATE",
+            resource_type="settings",
+            resource_id="initial_balances",
+            details=f"Saldos iniciales actualizados: Banco={req.initial_bank_balance}, Fondo Reserva={req.initial_reserve_fund}",
+            before_state=old_bal,
+            after_state=req.model_dump(),
+            user_override=current_user
+        )
+        return res
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/api/settings/backups")
+def get_backups(current_user: dict = Depends(require_admin)):
+    """
+    Returns list of all available database and JSON backups.
+    """
+    return {
+        "status": "success",
+        "backups": BackupService.get_backups_list()
+    }
+
+@router.post("/api/settings/backups/create")
+def create_backup(
+    request: Request = None,
+    current_user: dict = Depends(require_admin)
+):
+    """
+    Triggers an immediate database and JSON snapshot backup.
+    """
+    sm = get_sm()
+    try:
+        res = BackupService.execute_backup(sm=sm, request=request, include_json=True)
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al generar respaldo: {str(e)}")
+
+@router.get("/api/settings/backups/download/{filename}")
+def download_backup(
+    filename: str,
+    current_user: dict = Depends(require_admin)
+):
+    """
+    Secures and downloads a backup file by filename.
+    """
+    return BackupService.get_backup_file_response(filename)
+

@@ -8,7 +8,8 @@ from fastapi import APIRouter, HTTPException, Request, Response, Form, File, Upl
 from receipt_processor import ReceiptProcessor
 from ocr_helper import OCRHelper
 from notifications import NotificationManager
-from security import verify_twilio_signature, verify_meta_signature
+from security import verify_twilio_signature, verify_meta_signature, create_access_token
+from resident_bot import ResidentBotEngine
 
 router = APIRouter(tags=["WhatsApp & Webhooks"])
 
@@ -91,9 +92,11 @@ def send_meta_reply_document(to_number: str, doc_url: str, filename: str, captio
 
 @router.post("/api/upload-receipt")
 async def upload_receipt(
+    request: Request,
     message: str = Form(""),
     file: Optional[UploadFile] = File(None),
-    unit: Optional[str] = Form(None)
+    unit: Optional[str] = Form(None),
+    amount: Optional[float] = Form(None)
 ):
     sm = get_sm()
     RECEIPTS_DIR = get_receipts_dir()
@@ -101,16 +104,39 @@ async def upload_receipt(
     save_structured_receipt = get_save_structured_receipt()
     is_valid_name_for_mismatch_check = get_is_valid_name_for_mismatch_check()
 
+    # 0. Conversational Bot Interception (Resident Self-Service)
+    if not file and not amount:
+        bot_res = ResidentBotEngine.process_message(
+            text=message,
+            phone_number=None,
+            sm=sm,
+            has_media=False,
+            explicit_unit=unit,
+            base_url=str(request.base_url)
+        )
+        if not bot_res["is_payment"]:
+            return {
+                "status": "bot_reply",
+                "message": bot_res["reply_text"],
+                "intent": bot_res["intent"],
+                "unit": bot_res["unit_id"],
+                "action_url": bot_res["action_url"]
+            }
+
     # 1. Parse WhatsApp Message
     parsed_msg = ReceiptProcessor.parse_whatsapp_message(message)
 
     if unit:
         parsed_msg["unit"] = unit
+    elif not parsed_msg.get("unit"):
+        identified_unit = ResidentBotEngine.identify_unit(message, None, sm, explicit_unit=unit)
+        if identified_unit:
+            parsed_msg["unit"] = identified_unit["id"]
 
     if not parsed_msg["unit"]:
         return {
             "status": "error",
-            "message": "No se pudo identificar el Departamento o Unidad en el mensaje de WhatsApp. Por favor, asegúrate de incluir el número de departamento (ej. 'Departamento: 701')."
+            "message": "No se pudo identificar el Departamento o Unidad en el mensaje de WhatsApp. Por favor, asegúrate de incluir el número de departamento (ej. 'Depto: 106')."
         }
 
     if not parsed_msg["month"]:
@@ -242,6 +268,12 @@ async def upload_receipt(
     # 3. Parse receipt details (Amount, Reference, Date)
     extracted_amount, extracted_reference, extracted_date = ReceiptProcessor.parse_bank_receipt_text(file_text)
 
+    # Allow manual override of amount in case of OCR misreading
+    if amount is not None and float(amount) > 0:
+        extracted_amount = float(amount)
+    elif not extracted_amount and parsed_msg.get("amount"):
+        extracted_amount = float(parsed_msg["amount"])
+
     if not extracted_amount:
         extracted_amount = float(sm.config.get("default_aliquot_base", 70.0))
     if not extracted_reference:
@@ -289,23 +321,12 @@ async def upload_receipt(
                 payment_date=payment_date
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm,
-                    unit_id=unit_id,
-                    receipt_pdf_path=dest_pdf,
-                    receipt_no=receipt_no,
-                    resident_name=recipient_name,
-                    concept=concept,
-                    amount=matching_charge["amount"],
-                    payment_date=payment_date,
-                    reference=extracted_reference
-                )
-            except Exception as e:
-                print(f"Error sending upload-receipt charge notification: {e}")
 
             return {
                 "status": "success",
+                "item_id": matching_charge["id"],
+                "item_type": "charge",
+                "unit_id": unit_id,
                 "message": f"Comprobante conciliado exitosamente con la transacción bancaria #{extracted_reference} por {sm.config['currency']}{extracted_amount:.2f}.",
                 "details": {
                     "tipo": "Cargo Extraordinario / Multa",
@@ -317,7 +338,7 @@ async def upload_receipt(
                     "fecha_pago": payment_date,
                     "conciliacion": "Automática"
                 },
-                "receipt_url": f"/static/receipts/recibo_charge_{matching_charge['id']}.pdf",
+                "receipt_url": f"/api/receipts/charge/{matching_charge['id']}/pdf",
                 "comprobante_url": relative_url
             }
         else:
@@ -325,6 +346,7 @@ async def upload_receipt(
             matching_charge["reference"] = extracted_reference
             matching_charge["payment_date"] = payment_date
             matching_charge["comprobante_url"] = relative_url
+            matching_charge["voucher_amount"] = extracted_amount
             sm.sync()
 
             return {
@@ -374,28 +396,18 @@ async def upload_receipt(
                 abono_deuda=rec_result["abono_deuda"],
                 pago_extra=rec_result["pago_extra"],
                 saldo_deuda=rec_result["saldo_deuda"],
-                advance_aliquots=rec_result.get("advance_aliquots")
+                advance_aliquots=rec_result.get("advance_aliquots"),
+                sm=sm
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm,
-                    unit_id=unit_id,
-                    receipt_pdf_path=dest_pdf,
-                    receipt_no=receipt_no,
-                    resident_name=recipient_name,
-                    concept=concept,
-                    amount=rec_result["aliquot_paid"] + rec_result["late_fee_paid"] + rec_result["abono_deuda"] + rec_result["pago_extra"],
-                    payment_date=payment_date,
-                    reference=extracted_reference
-                )
-            except Exception as e:
-                print(f"Error sending upload-receipt aliquot notification: {e}")
 
             late_fee_msg = f" (incluye multa de {sm.config['currency']}{rec_result['late_fee_paid']:.2f} por pago después del día {sm.config['late_fee_day']})" if rec_result["late_fee_paid"] > 0 else ""
 
             return {
                 "status": "success",
+                "item_id": aliquot["id"],
+                "item_type": "aliquot",
+                "unit_id": unit_id,
                 "message": f"Comprobante conciliado exitosamente con la transacción bancaria #{extracted_reference} por {sm.config['currency']}{extracted_amount:.2f}{late_fee_msg}.",
                 "details": {
                     "tipo": "Alícuota Ordinaria",
@@ -408,7 +420,7 @@ async def upload_receipt(
                     "fecha_pago": payment_date,
                     "conciliacion": "Automática"
                 },
-                "receipt_url": f"/static/receipts/recibo_{aliquot['id']}.pdf",
+                "receipt_url": f"/api/receipts/aliquot/{aliquot['id']}/pdf",
                 "comprobante_url": relative_url
             }
         else:
@@ -428,18 +440,26 @@ async def upload_receipt(
                 aliquot["payment_date"] = payment_date
                 aliquot["late_fee"] = late_fee
                 aliquot["comprobante_url"] = relative_url
+                aliquot["voucher_amount"] = extracted_amount
             else:
+                unit_base_amt = float(sm.config.get("default_aliquot_base", 25.0))
+                for u in sm.data.get("units", []):
+                    if str(u.get("id")) == str(unit_id):
+                        unit_base_amt = float(u.get("aliquot_base", unit_base_amt))
+                        break
+
                 aliquot = {
                     "id": aliquot_id,
                     "unit": unit_id,
                     "month": parsed_msg["month"],
                     "year": parsed_msg["year"],
-                    "amount": extracted_amount,
+                    "amount": unit_base_amt,
                     "late_fee": late_fee,
                     "payment_date": payment_date,
                     "reference": extracted_reference,
                     "status": "Validación Manual",
-                    "comprobante_url": relative_url
+                    "comprobante_url": relative_url,
+                    "voucher_amount": extracted_amount
                 }
                 sm.data["aliquots"].append(aliquot)
 
@@ -493,23 +513,39 @@ async def whatsapp_webhook(
             raise HTTPException(status_code=403, detail="Firma de webhook de Twilio no válida.")
 
     base_url = str(request.base_url)
-    parsed_msg = ReceiptProcessor.parse_whatsapp_message(Body)
+    has_media = NumMedia > 0 and bool(MediaUrl0)
 
-    if not parsed_msg["unit"]:
-        response_text = (
-            "❌ No pudimos identificar tu número de departamento o unidad en el mensaje.\n\n"
-            "Por favor, vuelve a enviar tu comprobante con el siguiente formato:\n"
-            "Nombre: [Tu Nombre]\n"
-            "Cédula: [Tu Cédula]\n"
-            "Departamento: [Número de Depto]\n"
-            "Mes: [Mes de pago]"
-        )
+    # Conversational Bot Dispatch
+    bot_res = ResidentBotEngine.process_message(
+        text=Body,
+        phone_number=From,
+        sm=sm,
+        has_media=has_media,
+        base_url=base_url
+    )
+
+    if not bot_res["is_payment"]:
+        safe_reply = bot_res["reply_text"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         return Response(
-            content=f"<Response><Message><Body>{response_text}</Body></Message></Response>",
+            content=f"<Response><Message><Body>{safe_reply}</Body></Message></Response>",
             media_type="application/xml"
         )
 
-    unit_id = parsed_msg["unit"]
+    parsed_msg = ReceiptProcessor.parse_whatsapp_message(Body)
+    unit_id = bot_res.get("unit_id") or parsed_msg.get("unit")
+
+    if not unit_id:
+        response_text = (
+            "❌ No pudimos identificar tu número de departamento o unidad en el mensaje.\n\n"
+            "Por favor, indica tu departamento (ejemplo: 'Depto 106') al enviar tu comprobante."
+        )
+        safe_reply = response_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return Response(
+            content=f"<Response><Message><Body>{safe_reply}</Body></Message></Response>",
+            media_type="application/xml"
+        )
+
+    parsed_msg["unit"] = unit_id
     unit_exists = any(u["id"] == unit_id for u in sm.data["units"])
     if not unit_exists:
         response_text = f"❌ El departamento '{unit_id}' no está registrado en el condominio. Por favor verifica los datos."
@@ -603,22 +639,9 @@ async def whatsapp_webhook(
                 payment_date=payment_date
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm,
-                    unit_id=unit_id,
-                    receipt_pdf_path=dest_pdf,
-                    receipt_no=receipt_no,
-                    resident_name=recipient_name,
-                    concept=concept,
-                    amount=matching_charge["amount"],
-                    payment_date=payment_date,
-                    reference=extracted_reference
-                )
-            except Exception as e:
-                print(f"Error sending webhook charge notification: {e}")
 
-            public_pdf_url = f"{base_url}static/receipts/recibo_charge_{matching_charge['id']}.pdf"
+            receipt_token = create_access_token({"sub": f"unit-{unit_id}", "role": "owner", "unit_id": str(unit_id)})
+            public_pdf_url = f"{base_url}static/receipts/recibo_charge_{matching_charge['id']}.pdf?token={receipt_token}"
             response_xml = (
                 "<Response><Message>"
                 f"<Body>✅ ¡Gracias! Tu pago de {matching_charge['type']} por {sm.config['currency']}{matching_charge['amount']:.2f} ha sido conciliado en el banco Produbanco. Adjuntamos tu recibo oficial.</Body>"
@@ -675,23 +698,10 @@ async def whatsapp_webhook(
                 advance_aliquots=rec_result.get("advance_aliquots")
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm,
-                    unit_id=unit_id,
-                    receipt_pdf_path=dest_pdf,
-                    receipt_no=receipt_no,
-                    resident_name=recipient_name,
-                    concept=concept,
-                    amount=rec_result["aliquot_paid"] + rec_result["late_fee_paid"] + rec_result["abono_deuda"] + rec_result["pago_extra"],
-                    payment_date=payment_date,
-                    reference=extracted_reference
-                )
-            except Exception as e:
-                print(f"Error sending webhook aliquot notification: {e}")
 
             late_fee_msg = f" (incluye recargo de {sm.config['currency']}{rec_result['late_fee_paid']:.2f} por pago atrasado)" if rec_result["late_fee_paid"] > 0 else ""
-            public_pdf_url = f"{base_url}static/receipts/recibo_{aliquot['id']}.pdf"
+            receipt_token = create_access_token({"sub": f"unit-{unit_id}", "role": "owner", "unit_id": str(unit_id)})
+            public_pdf_url = f"{base_url}static/receipts/recibo_{aliquot['id']}.pdf?token={receipt_token}"
 
             response_xml = (
                 "<Response><Message>"
@@ -805,21 +815,21 @@ async def process_meta_webhook(request: Request):
     phone_masked = f"***{from_number[-4:]}" if from_number and len(from_number) >= 4 else "unknown"
     print(f"[Meta Webhook] Message received from {phone_masked} (Type: {msg_type})")
 
-    unit_id = None
-    owner_name = None
+    has_media = msg_type in ["image", "document"]
+    bot_res = ResidentBotEngine.process_message(
+        text=msg_text,
+        phone_number=from_number,
+        sm=sm,
+        has_media=has_media,
+        base_url=str(request.base_url)
+    )
 
-    def clean_phone(p):
-        return "".join(filter(str.isdigit, str(p)))
+    if not bot_res["is_payment"]:
+        send_meta_reply_text(from_number, bot_res["reply_text"])
+        return {"status": "handled", "intent": bot_res["intent"]}
 
-    clean_from = clean_phone(from_number)
-    for u in sm.data["units"]:
-        u_p1 = clean_phone(u.get("phone1", ""))
-        u_p2 = clean_phone(u.get("phone2", ""))
-        if clean_from and ((u_p1 and (clean_from[-9:] == u_p1[-9:] or u_p1[-9:] == clean_from[-9:])) or
-                           (u_p2 and (clean_from[-9:] == u_p2[-9:] or u_p2[-9:] == clean_from[-9:]))):
-            unit_id = u["id"]
-            owner_name = u["owner"]
-            break
+    unit_id = bot_res.get("unit_id")
+    owner_name = bot_res.get("unit", {}).get("owner") if bot_res.get("unit") else None
 
     parsed_msg = ReceiptProcessor.parse_whatsapp_message(msg_text)
     if not unit_id:
@@ -834,8 +844,7 @@ async def process_meta_webhook(request: Request):
     if not unit_id:
         response_text = (
             "❌ No pudimos identificar tu número de departamento o unidad en el mensaje o tu teléfono no está registrado.\n\n"
-            "Por favor, vuelve a enviar tu mensaje asegurándote de incluir el formato:\n"
-            "Departamento: [Número de Depto]"
+            "Por favor, indica tu departamento (ejemplo: 'Depto 106') al enviar tu comprobante."
         )
         send_meta_reply_text(from_number, response_text)
         return {"status": "error", "reason": "unit_not_identified"}
@@ -937,19 +946,12 @@ async def process_meta_webhook(request: Request):
                 late_fee=0.0, reference=extracted_reference, payment_date=payment_date
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm, unit_id=unit_id, receipt_pdf_path=dest_pdf, receipt_no=receipt_no,
-                    resident_name=recipient_name, concept=concept, amount=matching_charge["amount"],
-                    payment_date=payment_date, reference=extracted_reference
-                )
-            except Exception as e:
-                print(f"Error logging notifications: {e}")
 
             reply_body = f"✅ ¡Gracias! Tu pago de {matching_charge['type']} por {sm.config['currency']}{matching_charge['amount']:.2f} ha sido conciliado en el banco Produbanco. Adjuntamos tu recibo oficial."
             send_meta_reply_text(from_number, reply_body)
 
-            public_pdf_url = f"{base_url}static/receipts/recibo_charge_{matching_charge['id']}.pdf"
+            receipt_token = create_access_token({"sub": f"unit-{unit_id}", "role": "owner", "unit_id": str(unit_id)})
+            public_pdf_url = f"{base_url}static/receipts/recibo_charge_{matching_charge['id']}.pdf?token={receipt_token}"
             if "127.0.0.1" not in public_pdf_url:
                 send_meta_reply_document(from_number, public_pdf_url, f"recibo_charge_{matching_charge['id']}.pdf", f"Recibo Oficial {receipt_no}")
         else:
@@ -982,20 +984,13 @@ async def process_meta_webhook(request: Request):
                 advance_aliquots=rec_result.get("advance_aliquots")
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm, unit_id=unit_id, receipt_pdf_path=dest_pdf, receipt_no=receipt_no,
-                    resident_name=recipient_name, concept=concept, amount=rec_result["aliquot_paid"] + rec_result["late_fee_paid"] + rec_result["abono_deuda"] + rec_result["pago_extra"],
-                    payment_date=payment_date, reference=extracted_reference
-                )
-            except Exception as e:
-                print(f"Error logging notifications: {e}")
 
             late_fee_msg = f" (incluye recargo de {sm.config['currency']}{rec_result['late_fee_paid']:.2f} por pago atrasado)" if rec_result["late_fee_paid"] > 0 else ""
             reply_body = f"✅ ¡Muchas gracias! Tu pago de la alícuota de {aliquot['month']} ha sido registrado y conciliado exitosamente{late_fee_msg}. Adjuntamos tu recibo digital oficial."
             send_meta_reply_text(from_number, reply_body)
 
-            public_pdf_url = f"{base_url}static/receipts/recibo_{aliquot['id']}.pdf"
+            receipt_token = create_access_token({"sub": f"unit-{unit_id}", "role": "owner", "unit_id": str(unit_id)})
+            public_pdf_url = f"{base_url}static/receipts/recibo_{aliquot['id']}.pdf?token={receipt_token}"
             if "127.0.0.1" not in public_pdf_url:
                 send_meta_reply_document(from_number, public_pdf_url, f"recibo_{aliquot['id']}.pdf", f"Recibo Oficial {receipt_no}")
         else:

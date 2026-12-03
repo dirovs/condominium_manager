@@ -1,7 +1,8 @@
 import io
 import csv
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Response, Request
 from schemas import ExpenseCreate, ExpenseUpdate, OtherIncomeCreate, OtherIncomeUpdate
+from services.audit_service import AuditService
 
 router = APIRouter(tags=["Expenses & Other Incomes"])
 
@@ -15,24 +16,57 @@ def get_expenses():
     return sm.get_expenses_list()
 
 @router.post("/api/expenses")
-def create_expense(expense: ExpenseCreate):
+def create_expense(expense: ExpenseCreate, request: Request = None):
     sm = get_sm()
-    return sm.add_expense(expense.date, expense.category, expense.description, expense.amount)
+    created = sm.add_expense(expense.date, expense.category, expense.description, expense.amount)
+    AuditService.record(
+        sm=sm,
+        request=request,
+        action="CREATE",
+        resource_type="expense",
+        resource_id=created.get("id", ""),
+        details=f"Gasto registrado: {expense.description} por ${expense.amount:.2f} ({expense.category})",
+        after_state=created
+    )
+    return created
 
 @router.put("/api/expenses/{id}")
-def update_expense(id: str, exp: ExpenseUpdate):
+def update_expense(id: str, exp: ExpenseUpdate, request: Request = None):
     sm = get_sm()
+    old = next((e for e in sm.data.get("expenses", []) if e.get("id") == id), None)
+    old_copy = dict(old) if old else None
     updated = sm.update_expense(id, exp.date, exp.category, exp.description, exp.amount)
     if not updated:
         raise HTTPException(status_code=404, detail="Gasto no encontrado")
+    AuditService.record(
+        sm=sm,
+        request=request,
+        action="UPDATE",
+        resource_type="expense",
+        resource_id=id,
+        details=f"Gasto modificado: {exp.description} por ${exp.amount:.2f}",
+        before_state=old_copy,
+        after_state=updated
+    )
     return updated
 
 @router.delete("/api/expenses/{id}")
-def delete_expense(id: str):
+def delete_expense(id: str, request: Request = None):
     sm = get_sm()
+    old = next((e for e in sm.data.get("expenses", []) if e.get("id") == id), None)
+    old_copy = dict(old) if old else None
     success = sm.delete_expense(id)
     if not success:
         raise HTTPException(status_code=404, detail="Gasto no encontrado")
+    AuditService.record(
+        sm=sm,
+        request=request,
+        action="DELETE",
+        resource_type="expense",
+        resource_id=id,
+        details=f"Gasto eliminado (ID: {id})",
+        before_state=old_copy
+    )
     return {"status": "success"}
 
 @router.get("/api/expenses/export/csv")

@@ -2,7 +2,7 @@ import os
 import shutil
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
+from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
 
 from schemas import (
     BankTransactionCreate,
@@ -11,11 +11,14 @@ from schemas import (
     ReconcilePair,
     UndoPaymentRequest,
     ReviewQueueApproveRequest,
-    ReviewQueueRejectRequest
+    ReviewQueueRejectRequest,
+    AutoReconcileBatchRequest
 )
 from receipt_processor import ReceiptProcessor, BankStatementParser
+from reconciliation_engine import SmartReconciliationEngine
 from notifications import NotificationManager
 from security import require_admin
+from services.audit_service import AuditService
 
 router = APIRouter(tags=["Bank & Reconciliation"])
 
@@ -90,7 +93,8 @@ def update_bank_transaction_endpoint(old_reference: str, req: BankTransactionUpd
                 reference=new_ref,
                 payment_date=rec_date,
                 late_fee=aliquot_match.get("late_fee"),
-                reset_existing=True
+                reset_existing=True,
+                surplus_destination="future_aliquots"
             )
             # Generate receipt PDF
             dest_pdf = os.path.join(RECEIPTS_DIR, f"recibo_{aliquot_match['id']}.pdf")
@@ -182,14 +186,15 @@ async def upload_bank_statement(file: UploadFile = File(...)):
     sm = get_sm()
     UPLOADS_DIR = get_uploads_dir()
     file_ext = os.path.splitext(file.filename)[1].lower()
-    if file_ext not in [".pdf", ".png", ".jpg", ".jpeg", ".csv", ".xlsx"]:
-        raise HTTPException(status_code=400, detail="Formato de archivo no soportado.")
+    if file_ext not in [".pdf", ".png", ".jpg", ".jpeg", ".csv", ".xlsx", ".txt", ".tsv"]:
+        raise HTTPException(status_code=400, detail="Formato de archivo no soportado. Formatos admitidos: PDF, Excel (.xlsx), CSV, TXT, TSV o Imagen.")
 
     temp_path = os.path.join(UPLOADS_DIR, f"statement_{datetime.now().timestamp()}{file_ext}")
     with open(temp_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     try:
+        detected_bank = BankStatementParser.detect_bank_format(temp_path, file_ext)
         transactions = BankStatementParser.parse_statement_file(temp_path, file_ext)
 
         # Add transactions bulk filtering duplicates
@@ -197,7 +202,9 @@ async def upload_bank_statement(file: UploadFile = File(...)):
 
         return {
             "status": "success",
-            "message": f"Se procesó el archivo '{file.filename}' correctamente.",
+            "message": "Se procesó el extracto bancario correctamente.",
+            "detected_bank": detected_bank,
+            "filename": file.filename,
             "added": added,
             "duplicates": duplicates,
             "total_extracted": len(transactions)
@@ -252,7 +259,8 @@ def reconcile_manual(req: ReconcileManual):
             payment_date=req.payment_date,
             late_fee=req.late_fee,
             recipient_override=req.receipt_recipient,
-            reset_existing=reset_existing
+            reset_existing=reset_existing,
+            surplus_destination=req.surplus_destination or "future_aliquots"
         )
 
         if rec_result:
@@ -276,25 +284,18 @@ def reconcile_manual(req: ReconcileManual):
                 abono_deuda=rec_result["abono_deuda"],
                 pago_extra=rec_result["pago_extra"],
                 saldo_deuda=rec_result["saldo_deuda"],
-                advance_aliquots=rec_result.get("advance_aliquots")
+                advance_aliquots=rec_result.get("advance_aliquots"),
+                sm=sm
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm,
-                    unit_id=aliquot["unit"],
-                    receipt_pdf_path=dest_pdf,
-                    receipt_no=receipt_no,
-                    resident_name=resident_name,
-                    concept=concept,
-                    amount=rec_result["aliquot_paid"] + rec_result["late_fee_paid"] + rec_result["abono_deuda"] + rec_result["pago_extra"],
-                    payment_date=req.payment_date,
-                    reference=req.reference
-                )
-            except Exception as e:
-                print(f"Error sending manual notification: {e}")
-
-            return {"status": "success", "aliquot": aliquot, "receipt_url": f"/static/receipts/recibo_{aliquot['id']}.pdf"}
+            return {
+                "status": "success",
+                "aliquot": aliquot,
+                "item_id": aliquot["id"],
+                "item_type": "aliquot",
+                "unit_id": aliquot["unit"],
+                "receipt_url": f"/api/receipts/aliquot/{aliquot['id']}/pdf"
+            }
         raise HTTPException(status_code=404, detail="Aliquot record not found or could not be reconciled.")
 
     elif req.type == "charge":
@@ -306,8 +307,13 @@ def reconcile_manual(req: ReconcileManual):
                 break
 
         amt_to_use = req.amount
-        if amt_to_use is None:
-            amt_to_use = charge_rec["amount"] if charge_rec else 0.0
+        if amt_to_use is None or amt_to_use <= 0:
+            ref_clean = str(req.reference or "").strip().lower()
+            bank_tx = next((b for b in sm.data.get("bank_statement", []) if str(b.get("reference", "")).strip().lower() == ref_clean), None)
+            if bank_tx and float(bank_tx.get("amount", 0.0) or 0.0) > 0:
+                amt_to_use = float(bank_tx.get("amount", 0.0))
+            else:
+                amt_to_use = charge_rec["amount"] if charge_rec else 0.0
 
         rec_result = sm.reconcile_additional_charge(req.id, req.reference, req.payment_date, amount=amt_to_use, recipient_override=req.receipt_recipient)
         if rec_result:
@@ -333,22 +339,14 @@ def reconcile_manual(req: ReconcileManual):
                 saldo_deuda=rec_result["saldo_deuda"]
             )
 
-            try:
-                NotificationManager.send_receipt_notifications(
-                    sm=sm,
-                    unit_id=charge["unit"],
-                    receipt_pdf_path=dest_pdf,
-                    receipt_no=receipt_no,
-                    resident_name=resident_name,
-                    concept=concept,
-                    amount=rec_result["abono_deuda"] + rec_result["pago_extra"],
-                    payment_date=req.payment_date,
-                    reference=req.reference
-                )
-            except Exception as e:
-                print(f"Error sending manual notification: {e}")
-
-            return {"status": "success", "charge": charge, "receipt_url": f"/static/receipts/recibo_charge_{charge['id']}.pdf"}
+            return {
+                "status": "success",
+                "charge": charge,
+                "item_id": charge["id"],
+                "item_type": "charge",
+                "unit_id": charge["unit"],
+                "receipt_url": f"/api/receipts/charge/{charge['id']}/pdf"
+            }
         raise HTTPException(status_code=404, detail="Additional charge record not found or could not be reconciled.")
 
 @router.post("/api/reconcile-pair")
@@ -410,22 +408,13 @@ def reconcile_pair(req: ReconcilePair):
             payment_date=bank_tx["date"]
         )
 
-        try:
-            NotificationManager.send_receipt_notifications(
-                sm=sm,
-                unit_id=aliquot["unit"],
-                receipt_pdf_path=dest_pdf,
-                receipt_no=receipt_no,
-                resident_name=resident_name,
-                concept=concept,
-                amount=bank_amount,
-                payment_date=bank_tx["date"],
-                reference=req.bank_reference
-            )
-        except Exception as e:
-            print(f"Error sending reconcile-pair aliquot notification: {e}")
-
-        return {"status": "success", "receipt_url": f"/static/receipts/recibo_{aliquot['id']}.pdf"}
+        return {
+            "status": "success",
+            "item_id": aliquot["id"],
+            "item_type": "aliquot",
+            "unit_id": aliquot["unit"],
+            "receipt_url": f"/api/receipts/aliquot/{aliquot['id']}/pdf"
+        }
 
     elif req.payment_type == "charge":
         # Find charge
@@ -464,28 +453,23 @@ def reconcile_pair(req: ReconcilePair):
             resident_name=resident_name,
             unit=charge["unit"],
             concept=concept,
-            amount=actual_paid,
+            amount=0.0,
             late_fee=0.0,
             reference=req.bank_reference,
-            payment_date=bank_tx["date"]
+            payment_date=bank_tx["date"],
+            abono_deuda=reconcile_res.get("abono_deuda", actual_paid) if reconcile_res else actual_paid,
+            pago_extra=reconcile_res.get("pago_extra", 0.0) if reconcile_res else 0.0,
+            saldo_deuda=reconcile_res.get("saldo_deuda", 0.0) if reconcile_res else 0.0,
+            sm=sm
         )
 
-        try:
-            NotificationManager.send_receipt_notifications(
-                sm=sm,
-                unit_id=charge["unit"],
-                receipt_pdf_path=dest_pdf,
-                receipt_no=receipt_no,
-                resident_name=resident_name,
-                concept=concept,
-                amount=actual_paid,
-                payment_date=bank_tx["date"],
-                reference=req.bank_reference
-            )
-        except Exception as e:
-            print(f"Error sending reconcile-pair charge notification: {e}")
-
-        return {"status": "success", "receipt_url": f"/static/receipts/recibo_charge_{charge['id']}.pdf"}
+        return {
+            "status": "success",
+            "item_id": charge["id"],
+            "item_type": "charge",
+            "unit_id": charge["unit"],
+            "receipt_url": f"/api/receipts/charge/{charge['id']}/pdf"
+        }
 
     raise HTTPException(status_code=400, detail="Tipo de pago inválido.")
 
@@ -504,10 +488,18 @@ def reconcile_mass():
         raise HTTPException(status_code=500, detail=f"Error durante la conciliación masiva: {e}")
 
 @router.post("/api/undo-payment")
-def undo_payment_route(req: UndoPaymentRequest):
+def undo_payment_route(req: UndoPaymentRequest, request: Request = None):
     sm = get_sm()
     success = sm.undo_payment(req.id, req.type)
     if success:
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="DELETE",
+            resource_type=f"{req.type}_payment",
+            resource_id=req.id,
+            details=f"Pago deshecho/anulado para {req.type} ID: {req.id}"
+        )
         return {"status": "success", "message": "Pago eliminado/deshecho correctamente."}
     raise HTTPException(status_code=400, detail="No se pudo eliminar/deshacer el pago.")
 
@@ -561,7 +553,7 @@ def get_reconciliation_review_queue():
     }
 
 @router.post("/api/reconcile/review-queue/{item_id}/approve")
-def approve_review_queue_item(item_id: str, req: ReviewQueueApproveRequest):
+def approve_review_queue_item(item_id: str, req: ReviewQueueApproveRequest, request: Request = None):
     """
     Approves a doubtful / manual voucher from the review queue and triggers conciliation.
     """
@@ -574,10 +566,21 @@ def approve_review_queue_item(item_id: str, req: ReviewQueueApproveRequest):
             type="aliquot",
             reference=req.bank_reference,
             payment_date=req.payment_date or datetime.now().strftime("%Y-%m-%d"),
+            late_fee=req.late_fee,
             amount=req.amount,
-            receipt_recipient=req.receipt_recipient or "inquilino"
+            receipt_recipient=req.receipt_recipient or "inquilino",
+            surplus_destination=req.surplus_destination or "future_aliquots"
         )
-        return reconcile_manual(manual_req)
+        res = reconcile_manual(manual_req)
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="APPROVE",
+            resource_type="aliquot_review_queue",
+            resource_id=item_id,
+            details=f"Comprobante manual aprobado y conciliado para alícuota {item_id} (Ref: {req.bank_reference})"
+        )
+        return res
 
     # Check if charge
     charge = next((c for c in sm.data.get("additional_charges", []) if c["id"] == item_id), None)
@@ -590,12 +593,21 @@ def approve_review_queue_item(item_id: str, req: ReviewQueueApproveRequest):
             amount=req.amount,
             receipt_recipient=req.receipt_recipient or "inquilino"
         )
-        return reconcile_manual(manual_req)
+        res = reconcile_manual(manual_req)
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="APPROVE",
+            resource_type="charge_review_queue",
+            resource_id=item_id,
+            details=f"Comprobante manual aprobado y conciliado para cargo {item_id} (Ref: {req.bank_reference})"
+        )
+        return res
 
     raise HTTPException(status_code=404, detail="Registro no encontrado en la cola de revisión.")
 
 @router.post("/api/reconcile/review-queue/{item_id}/reject")
-def reject_review_queue_item(item_id: str, req: ReviewQueueRejectRequest):
+def reject_review_queue_item(item_id: str, req: ReviewQueueRejectRequest, request: Request = None):
     """
     Rejects a voucher from the review queue and resets its status to 'Pendiente'.
     """
@@ -603,10 +615,21 @@ def reject_review_queue_item(item_id: str, req: ReviewQueueRejectRequest):
     # Check if aliquot
     aliquot = next((a for a in sm.data.get("aliquots", []) if a["id"] == item_id), None)
     if aliquot:
+        old_copy = dict(aliquot)
         aliquot["status"] = "Pendiente"
         aliquot["reference"] = ""
         aliquot["comprobante_url"] = ""
         sm.sync()
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="REJECT",
+            resource_type="aliquot_review_queue",
+            resource_id=item_id,
+            details=f"Comprobante manual rechazado para alícuota {item_id}. Motivo: {req.reason}",
+            before_state=old_copy,
+            after_state=aliquot
+        )
         return {
             "status": "success",
             "message": f"Comprobante de la alícuota {item_id} rechazado. Motivo: {req.reason}",
@@ -615,10 +638,21 @@ def reject_review_queue_item(item_id: str, req: ReviewQueueRejectRequest):
 
     charge = next((c for c in sm.data.get("additional_charges", []) if c["id"] == item_id), None)
     if charge:
+        old_copy = dict(charge)
         charge["status"] = "Pendiente"
         charge["reference"] = ""
         charge["comprobante_url"] = ""
         sm.sync()
+        AuditService.record(
+            sm=sm,
+            request=request,
+            action="REJECT",
+            resource_type="charge_review_queue",
+            resource_id=item_id,
+            details=f"Comprobante manual rechazado para cargo {item_id}. Motivo: {req.reason}",
+            before_state=old_copy,
+            after_state=charge
+        )
         return {
             "status": "success",
             "message": f"Comprobante del cargo {item_id} rechazado. Motivo: {req.reason}",
@@ -626,4 +660,39 @@ def reject_review_queue_item(item_id: str, req: ReviewQueueRejectRequest):
         }
 
     raise HTTPException(status_code=404, detail="Registro no encontrado en la cola de revisión.")
+
+@router.get("/api/bank/reconciliation-suggestions")
+def get_reconciliation_suggestions():
+    """
+    Returns AI/heuristic-based matching suggestions between unreconciled bank transactions
+    and pending aliquots / additional charges, ranked by confidence score (0-100).
+    """
+    sm = get_sm()
+    suggestions = SmartReconciliationEngine.generate_suggestions(sm)
+    high_count = sum(1 for s in suggestions if s["score"] >= 80)
+    medium_count = sum(1 for s in suggestions if 50 <= s["score"] < 80)
+    
+    return {
+        "status": "success",
+        "total_suggestions": len(suggestions),
+        "high_confidence_count": high_count,
+        "medium_confidence_count": medium_count,
+        "suggestions": suggestions
+    }
+
+@router.post("/api/bank/auto-reconcile-batch")
+def auto_reconcile_batch(req: AutoReconcileBatchRequest):
+    """
+    Executes 1-click automatic batch reconciliation for suggestions meeting min_score or selected IDs.
+    """
+    sm = get_sm()
+    RECEIPTS_DIR = get_receipts_dir()
+    res = SmartReconciliationEngine.execute_batch_reconcile(
+        sm=sm,
+        min_score=req.min_score or 80,
+        selected_ids=req.selected_suggestion_ids,
+        receipts_dir=RECEIPTS_DIR
+    )
+    return res
+
 

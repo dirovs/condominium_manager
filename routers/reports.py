@@ -25,9 +25,13 @@ def get_summary():
     return sm.get_summary()
 
 @router.get("/api/debtors")
-def get_debtors(current_user: Optional[dict] = Depends(get_current_user)):
+def get_debtors(
+    unit: Optional[str] = None,
+    search: Optional[str] = None,
+    current_user: Optional[dict] = Depends(get_current_user)
+):
     sm = get_sm()
-    all_debtors = sm.get_debtors()
+    all_debtors = sm.get_debtors(unit=unit, search=search)
     if current_user and isinstance(current_user, dict):
         role = str(current_user.get("role", "")).lower()
         if role in ["owner", "tenant"]:
@@ -36,17 +40,33 @@ def get_debtors(current_user: Optional[dict] = Depends(get_current_user)):
     return all_debtors
 
 @router.get("/api/debtors/export/csv")
-def export_debtors_csv(current_user: dict = Depends(require_admin)):
+def export_debtors_csv(
+    unit: Optional[str] = None,
+    search: Optional[str] = None,
+    current_user: dict = Depends(require_admin)
+):
     sm = get_sm()
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Unidad", "Propietario", "Meses Vencidos", "Detalles Deuda", "Deuda Total"])
+    writer.writerow([
+        "Unidad", "Propietario", "Inquilino", "Meses Vencidos",
+        "Detalles Deuda (Alícuotas)", "Detalle Cargos Extras",
+        "Deuda Alícuotas", "Multas", "Cargos Extras", "Deuda Total"
+    ])
 
-    debtors = sm.get_debtors()
+    debtors = sm.get_debtors(unit=unit, search=search)
     for d in debtors:
         writer.writerow([
-            d["unit"], d["owner"], d["unpaid_aliquots_count"],
-            ", ".join(d["details"]), f"{d['total_debt']:.2f}"
+            d["unit"],
+            d.get("owner", "-"),
+            d.get("tenant", "-"),
+            d.get("unpaid_aliquots_count", 0),
+            ", ".join(d.get("details", [])),
+            d.get("charges_str", "-"),
+            f"{d.get('unpaid_aliquots_amount', 0.0):.2f}",
+            f"{d.get('late_fees', 0.0):.2f}",
+            f"{d.get('unpaid_charges_amount', 0.0):.2f}",
+            f"{d.get('total_debt', 0.0):.2f}"
         ])
 
     csv_data = output.getvalue()
@@ -104,17 +124,18 @@ def get_reports_preview(
     min_debt: float = 0.0,
     status_filter: Optional[str] = None,
     record_type: Optional[str] = None,
+    search: Optional[str] = None,
     current_user: dict = Depends(require_admin)
 ):
     sm = get_sm()
     try:
         report_type_clean = str(report_type or "payments").strip().lower()
         if report_type_clean == "payments":
-            return sm.get_payments_report_data(start_date=start_date, end_date=end_date, unit=unit, category=category)
+            return sm.get_payments_report_data(start_date=start_date, end_date=end_date, unit=unit, category=category, search=search)
         elif report_type_clean in ["debtors", "deudores"]:
-            return sm.get_debtors_report_data(unit=unit, min_debt=min_debt, status_filter=status_filter)
+            return sm.get_debtors_report_data(unit=unit, min_debt=min_debt, status_filter=status_filter, search=search)
         elif report_type_clean in ["unreconciled", "sin_conciliar"]:
-            return sm.get_unreconciled_report_data(start_date=start_date, end_date=end_date, record_type=record_type)
+            return sm.get_unreconciled_report_data(start_date=start_date, end_date=end_date, record_type=record_type, search=search)
         else:
             raise HTTPException(status_code=400, detail=f"Tipo de reporte '{report_type}' no soportado.")
     except Exception as e:
@@ -130,6 +151,7 @@ def export_report_pdf(
     min_debt: float = 0.0,
     status_filter: Optional[str] = None,
     record_type: Optional[str] = None,
+    search: Optional[str] = None,
     current_user: dict = Depends(require_admin)
 ):
     sm = get_sm()
@@ -143,19 +165,19 @@ def export_report_pdf(
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         if report_type_clean == "payments":
-            data = sm.get_payments_report_data(start_date=start_date, end_date=end_date, unit=unit, category=category)
+            data = sm.get_payments_report_data(start_date=start_date, end_date=end_date, unit=unit, category=category, search=search)
             dest_file = os.path.join(RECEIPTS_DIR, f"reporte_pagos_{timestamp}.pdf")
             FinancialReportPDFGenerator.generate_payments_report_pdf(dest_file, data, condo_name=condo_name, currency=currency, condo_address=condo_address, condo_ruc=condo_ruc)
             return FileResponse(dest_file, media_type="application/pdf", filename=f"reporte_pagos_{timestamp}.pdf")
 
         elif report_type_clean in ["debtors", "deudores"]:
-            data = sm.get_debtors_report_data(unit=unit, min_debt=min_debt, status_filter=status_filter)
+            data = sm.get_debtors_report_data(unit=unit, min_debt=min_debt, status_filter=status_filter, search=search)
             dest_file = os.path.join(RECEIPTS_DIR, f"reporte_deudores_{timestamp}.pdf")
             FinancialReportPDFGenerator.generate_debtors_report_pdf(dest_file, data, condo_name=condo_name, currency=currency, condo_address=condo_address, condo_ruc=condo_ruc)
             return FileResponse(dest_file, media_type="application/pdf", filename=f"reporte_deudores_{timestamp}.pdf")
 
         elif report_type_clean in ["unreconciled", "sin_conciliar"]:
-            data = sm.get_unreconciled_report_data(start_date=start_date, end_date=end_date, record_type=record_type)
+            data = sm.get_unreconciled_report_data(start_date=start_date, end_date=end_date, record_type=record_type, search=search)
             dest_file = os.path.join(RECEIPTS_DIR, f"reporte_sin_conciliar_{timestamp}.pdf")
             FinancialReportPDFGenerator.generate_unreconciled_report_pdf(dest_file, data, condo_name=condo_name, currency=currency, condo_address=condo_address, condo_ruc=condo_ruc)
             return FileResponse(dest_file, media_type="application/pdf", filename=f"reporte_sin_conciliar_{timestamp}.pdf")
@@ -175,6 +197,7 @@ def export_report_excel(
     min_debt: float = 0.0,
     status_filter: Optional[str] = None,
     record_type: Optional[str] = None,
+    search: Optional[str] = None,
     current_user: dict = Depends(require_admin)
 ):
     sm = get_sm()
@@ -188,19 +211,19 @@ def export_report_excel(
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         if report_type_clean == "payments":
-            data = sm.get_payments_report_data(start_date=start_date, end_date=end_date, unit=unit, category=category)
+            data = sm.get_payments_report_data(start_date=start_date, end_date=end_date, unit=unit, category=category, search=search)
             dest_file = os.path.join(RECEIPTS_DIR, f"reporte_pagos_{timestamp}.xlsx")
             FinancialReportExcelGenerator.generate_payments_report_excel(dest_file, data, condo_name=condo_name, currency=currency, condo_address=condo_address, condo_ruc=condo_ruc)
             return FileResponse(dest_file, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename=f"reporte_pagos_{timestamp}.xlsx")
 
         elif report_type_clean in ["debtors", "deudores"]:
-            data = sm.get_debtors_report_data(unit=unit, min_debt=min_debt, status_filter=status_filter)
+            data = sm.get_debtors_report_data(unit=unit, min_debt=min_debt, status_filter=status_filter, search=search)
             dest_file = os.path.join(RECEIPTS_DIR, f"reporte_deudores_{timestamp}.xlsx")
             FinancialReportExcelGenerator.generate_debtors_report_excel(dest_file, data, condo_name=condo_name, currency=currency, condo_address=condo_address, condo_ruc=condo_ruc)
             return FileResponse(dest_file, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename=f"reporte_deudores_{timestamp}.xlsx")
 
         elif report_type_clean in ["unreconciled", "sin_conciliar"]:
-            data = sm.get_unreconciled_report_data(start_date=start_date, end_date=end_date, record_type=record_type)
+            data = sm.get_unreconciled_report_data(start_date=start_date, end_date=end_date, record_type=record_type, search=search)
             dest_file = os.path.join(RECEIPTS_DIR, f"reporte_sin_conciliar_{timestamp}.xlsx")
             FinancialReportExcelGenerator.generate_unreconciled_report_excel(dest_file, data, condo_name=condo_name, currency=currency, condo_address=condo_address, condo_ruc=condo_ruc)
             return FileResponse(dest_file, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename=f"reporte_sin_conciliar_{timestamp}.xlsx")

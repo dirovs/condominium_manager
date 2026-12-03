@@ -90,14 +90,21 @@ def detect_column_mapping(header_row, is_xlsx=False):
     return col_mapping
 
 @router.get("/api/units")
-def get_units(current_user: Optional[dict] = Depends(get_current_user)):
+def get_units(
+    building_id: Optional[str] = None,
+    current_user: Optional[dict] = Depends(get_current_user)
+):
     sm = get_sm()
+    units = sm.data["units"]
+    if building_id:
+        units = [u for u in units if str(u.get("building_id") or "TORRE-6") == building_id]
+
     if current_user and isinstance(current_user, dict):
         role = str(current_user.get("role", "")).lower()
         if role in ["owner", "tenant"]:
             my_unit = str(current_user.get("unit_id") or current_user.get("unit") or "")
-            return [u for u in sm.data["units"] if str(u.get("id")) == my_unit]
-    return sm.data["units"]
+            return [u for u in units if str(u.get("id")) == my_unit]
+    return units
 
 @router.post("/api/units")
 def create_or_update_unit(unit: UnitCreate):
@@ -113,7 +120,10 @@ def create_or_update_unit(unit: UnitCreate):
         aliquot_base=unit.aliquot_base,
         cedula_owner=unit.cedula_owner,
         cedula_tenant=unit.cedula_tenant,
-        receipt_recipient_type=unit.receipt_recipient_type
+        receipt_recipient_type=unit.receipt_recipient_type,
+        building_id=unit.building_id or "TORRE-6",
+        floor=unit.floor or 1,
+        aliquot_percentage=unit.aliquot_percentage or 0.0
     )
 
 @router.delete("/api/units/{unit_id}")
