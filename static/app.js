@@ -1354,6 +1354,14 @@ function renderAliquotsTable() {
         const ownerDisplay = a.owner ? escapeHtml(a.owner) : '<span class="text-muted">Desconocido</span>';
         const tenantDisplay = a.tenant ? escapeHtml(a.tenant) : '<span class="text-muted">-</span>';
 
+        const deliveryLogsCount = Array.isArray(a.receipt_delivery_logs) ? a.receipt_delivery_logs.length : 0;
+        let deliveryStatusHtml = '';
+        if (a.receipt_sent) {
+            deliveryStatusHtml = `<br/><button type="button" onclick="openReceiptDeliveryModal('${a.id}')" title="Verificar estado de envío del recibo" style="margin-top:4px; padding:2px 7px; font-size:10.5px; font-weight:600; color:#047857; background:#d1fae5; border:1px solid #a7f3d0; border-radius:9999px; cursor:pointer; display:inline-flex; align-items:center; gap:3px;"><i data-lucide="check-check" style="width:11px;height:11px;"></i> Enviado</button>`;
+        } else if (a.status === 'Pagado') {
+            deliveryStatusHtml = `<br/><button type="button" onclick="openReceiptDeliveryModal('${a.id}')" title="Verificar estado de envío del recibo" style="margin-top:4px; padding:2px 7px; font-size:10.5px; font-weight:500; color:#64748b; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:9999px; cursor:pointer; display:inline-flex; align-items:center; gap:3px;"><i data-lucide="mail" style="width:11px;height:11px;"></i> ${deliveryLogsCount > 0 ? 'Ver envío' : 'No enviado'}</button>`;
+        }
+
         row.innerHTML = `
             <td><small>${escapeHtml(a.id || '')}</small></td>
             <td><strong>${escapeHtml(a.unit || '')}</strong></td>
@@ -1365,7 +1373,7 @@ function renderAliquotsTable() {
             <td><strong>${currency}${(a.amount + a.late_fee).toFixed(2)}</strong></td>
             <td>${a.payment_date || '-'}</td>
             <td>${refDisplay}</td>
-            <td><span class="status-badge ${statusClass}">${statusText}</span></td>
+            <td><span class="status-badge ${statusClass}">${statusText}</span>${deliveryStatusHtml}</td>
             <td>${actions}</td>
         `;
         tableBody.appendChild(row);
@@ -1487,9 +1495,14 @@ async function uploadReceiptForAliquot(id, file) {
             const result = await res.json();
             if (result.status === 'success') {
                 showToast("¡Comprobante procesado y conciliado en banco!");
-                if (result.receipt_url) {
-                    window.open(getAuthUrl(result.receipt_url), '_blank');
-                }
+                loadAllData();
+                promptSendReceiptAfterReconcile(
+                    result.item_id || id,
+                    result.item_type || 'aliquot',
+                    result.unit_id || (result.details && result.details.unidad),
+                    result.receipt_url
+                );
+                return;
             } else if (result.status === 'manual_validation') {
                 showToast("Comprobante registrado: Referencia no coincide (Validación Manual).", "warning");
             } else if (result.status === 'error') {
@@ -1848,19 +1861,75 @@ function renderDebtorsTable() {
     lucide.createIcons();
 }
 
+let additionalChargesSortCol = 'unit';
+let additionalChargesSortAsc = true;
+
+function sortAdditionalChargesTable(col) {
+    if (additionalChargesSortCol === col) {
+        additionalChargesSortAsc = !additionalChargesSortAsc;
+    } else {
+        additionalChargesSortCol = col;
+        additionalChargesSortAsc = true;
+    }
+    renderAdditionalChargesTable();
+}
+window.sortAdditionalChargesTable = sortAdditionalChargesTable;
+
 // Render Additional Charges Log table
 function renderAdditionalChargesTable() {
     const tbody = document.getElementById('table-additional-charges').querySelector('tbody');
     tbody.innerHTML = "";
     const currency = settingsData.currency || '$';
 
-    if (additionalChargesData.length === 0) {
-        tbody.innerHTML = getTableEmptyStateHtml(9, 'alert-triangle', 'No hay cobros extraordinarios registrados.');
+    const searchInput = document.getElementById('search-additional-charges');
+    const statusSelect = document.getElementById('filter-additional-charges-status');
+    const searchTerm = searchInput ? searchInput.value.trim().toLowerCase() : '';
+    const statusFilter = statusSelect ? statusSelect.value.trim() : '';
+
+    let filtered = (additionalChargesData || []).filter(c => {
+        if (statusFilter && c.status !== statusFilter) return false;
+        if (searchTerm) {
+            const haystack = [
+                c.id, c.unit, c.owner, c.owner_name, c.tenant, c.tenant_name,
+                c.type, c.description, c.reference
+            ].map(x => String(x || '').toLowerCase()).join(' ');
+            if (!haystack.includes(searchTerm)) return false;
+        }
+        return true;
+    });
+
+    filtered.sort((a, b) => {
+        let va = a[additionalChargesSortCol];
+        let vb = b[additionalChargesSortCol];
+        if (additionalChargesSortCol === 'owner') {
+            va = a.owner || a.owner_name || '';
+            vb = b.owner || b.owner_name || '';
+        }
+        if (additionalChargesSortCol === 'amount') {
+            const na = Number(va || 0);
+            const nb = Number(vb || 0);
+            return additionalChargesSortAsc ? na - nb : nb - na;
+        }
+        if (additionalChargesSortCol === 'unit') {
+            const sa = String(va || '');
+            const sb = String(vb || '');
+            const cmp = sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' });
+            return additionalChargesSortAsc ? cmp : -cmp;
+        }
+        const sa = String(va || '').toLowerCase();
+        const sb = String(vb || '').toLowerCase();
+        if (sa < sb) return additionalChargesSortAsc ? -1 : 1;
+        if (sa > sb) return additionalChargesSortAsc ? 1 : -1;
+        return 0;
+    });
+
+    if (filtered.length === 0) {
+        tbody.innerHTML = getTableEmptyStateHtml(9, 'alert-triangle', 'No hay cobros extraordinarios que coincidan con el filtro.');
         lucide.createIcons();
         return;
     }
 
-    additionalChargesData.forEach(c => {
+    filtered.forEach(c => {
         const row = document.createElement('tr');
         
         const hasReceipt = c.reference && c.reference.trim() !== "";
@@ -4958,6 +5027,7 @@ async function showAbonosHistory(chargeId) {
         showToast("No se encontró el registro de la deuda.", "error");
         return;
     }
+    window.currentAbonosHistoryCharge = c;
     const currency = settingsData.currency || '$';
     const abonos = c.abonos || [];
     const headerBox = document.getElementById('abonos-history-header');
@@ -5004,6 +5074,90 @@ async function showAbonosHistory(chargeId) {
         lucide.createIcons();
     }
 }
+
+function printAbonosHistory() {
+    const c = window.currentAbonosHistoryCharge;
+    if (!c) {
+        showToast("No hay historial de abonos cargado para imprimir.", "error");
+        return;
+    }
+    const currency = settingsData.currency || '$';
+    const condoName = settingsData.condo_name || 'CondoManager';
+    const abonos = c.abonos || [];
+    const initAmt = Number(c.initial_amount || (c.amount + (c.paid_amount || 0))).toFixed(2);
+    const paidAmt = Number(c.paid_amount || 0).toFixed(2);
+    const remainingAmt = Number(c.amount || 0).toFixed(2);
+
+    const rowsHtml = abonos.length === 0
+        ? '<tr><td colspan="5" style="text-align:center; padding:12px;">No hay abonos registrados.</td></tr>'
+        : abonos.map((ab, idx) => `
+            <tr>
+                <td>#${idx + 1}</td>
+                <td>${escapeHtml(ab.date || '-')}</td>
+                <td><code>${escapeHtml(ab.reference || '-')}</code></td>
+                <td style="text-align:right; font-weight:600;">${currency}${Number(ab.amount || 0).toFixed(2)}</td>
+                <td>${escapeHtml(ab.status || 'Abono Parcial')}</td>
+            </tr>
+        `).join('');
+
+    const html = `<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Historial de Abonos - Depto ${escapeHtml(String(c.unit))}</title>
+    <style>
+        body { font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b; margin: 28px; font-size: 13px; }
+        h1 { font-size: 18px; margin: 0 0 4px 0; }
+        .sub { color: #64748b; font-size: 12px; margin-bottom: 18px; }
+        .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; margin-bottom: 18px; }
+        .summary div small { display: block; color: #64748b; font-size: 11px; }
+        .summary div strong { font-size: 13px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+        th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }
+        th { background: #f1f5f9; font-size: 11.5px; text-transform: uppercase; color: #475569; }
+        .footer { margin-top: 24px; font-size: 11px; color: #64748b; text-align: right; }
+        @media print { body { margin: 15px; } }
+    </style>
+</head>
+<body>
+    <h1>${escapeHtml(condoName)} — Historial de Abonos a la Deuda</h1>
+    <div class="sub">Fecha de emisión: ${new Date().toLocaleString()}</div>
+    <div class="summary">
+        <div><small>Unidad / Propietario</small><strong>Depto ${escapeHtml(String(c.unit))} — ${escapeHtml(c.owner || '-')}</strong></div>
+        <div><small>Concepto</small><strong>${escapeHtml(c.type || '')}: ${escapeHtml(c.description || '')}</strong></div>
+        <div><small>Deuda Inicial</small><strong>${currency}${initAmt}</strong></div>
+        <div><small>Total Abonado</small><strong style="color:#059669;">${currency}${paidAmt}</strong></div>
+        <div><small>Saldo Pendiente</small><strong style="color:${Number(remainingAmt) > 0 ? '#dc2626' : '#059669'};">${currency}${remainingAmt}</strong></div>
+        <div><small>Estado Actual</small><strong>${escapeHtml(c.status || 'Pendiente')}</strong></div>
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th>#</th>
+                <th>Fecha</th>
+                <th>Referencia</th>
+                <th style="text-align:right;">Monto Abonado</th>
+                <th>Estado</th>
+            </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+    </table>
+    <div class="footer">Documento generado por CondoManager</div>
+</body>
+</html>`;
+
+    const printWin = window.open('', '_blank', 'width=850,height=650');
+    if (!printWin) {
+        showToast("Por favor permite las ventanas emergentes para imprimir.", "warning");
+        return;
+    }
+    printWin.document.open();
+    printWin.document.write(html);
+    printWin.document.close();
+    printWin.focus();
+    setTimeout(() => { printWin.print(); }, 250);
+}
+window.printAbonosHistory = printAbonosHistory;
 window.showAbonosHistory = showAbonosHistory;
 
 async function deleteInitialDebt(id) {
@@ -5631,8 +5785,9 @@ function renderReportTable(data, type) {
         let totExtras = 0;
         let totDeuda = 0;
         let html = '';
+        window.lastDebtorsReportRecords = records;
 
-        records.forEach(r => {
+        records.forEach((r, idx) => {
             const alic = parseFloat(r.aliquots_debt || 0);
             const multas = parseFloat(r.late_fees || 0);
             const extras = parseFloat(r.charges_debt || 0);
@@ -5646,33 +5801,74 @@ function renderReportTable(data, type) {
             let morosityBadge = '';
             const months = r.unpaid_aliquots_count || 0;
             if (total <= 0.01) {
-                morosityBadge = '<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #34d399;">Al Día</span>';
+                morosityBadge = '<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #059669;">Al Día</span>';
             } else if (months <= 1 && extras === 0) {
-                morosityBadge = '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24;">Mora Leve (1 mes)</span>';
+                morosityBadge = '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #d97706;">Mora Leve (1 mes)</span>';
             } else if (months <= 3) {
-                morosityBadge = `<span class="badge" style="background: rgba(239, 68, 68, 0.2); color: #f87171;">Mora Media (${months} meses)</span>`;
+                morosityBadge = `<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #dc2626;">Mora Media (${months} meses)</span>`;
             } else {
-                morosityBadge = `<span class="badge" style="background: rgba(239, 68, 68, 0.4); color: #fca5a5;">Mora Crítica (${months} meses)</span>`;
+                morosityBadge = `<span class="badge" style="background: rgba(239, 68, 68, 0.25); color: #b91c1c;">Mora Crítica (${months} meses)</span>`;
             }
 
+            // Compact summary + "Ver detalle" button for Meses/Períodos
+            const periodsArr = Array.isArray(r.unpaid_periods) ? r.unpaid_periods : [];
+            let periodsSummaryHtml = '<span class="text-muted">-</span>';
+            if (periodsArr.length > 0) {
+                const firstP = escapeHtml(String(periodsArr[0]));
+                const extraCount = periodsArr.length - 1;
+                const summaryLabel = extraCount > 0 ? `${firstP} <span style="color:var(--text-muted);">(+${extraCount} más)</span>` : firstP;
+                periodsSummaryHtml = `
+                    <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+                        <span style="font-size:0.78rem;">${summaryLabel}</span>
+                        <button type="button" class="btn btn-secondary-sm" onclick="openDebtorDetailModal(${idx}, 'periods')" style="padding:2px 8px; font-size:0.7rem;">
+                            <i data-lucide="eye" style="width:11px;height:11px;"></i> Ver detalle
+                        </button>
+                    </div>`;
+            } else if (r.periods_str && r.periods_str !== '-') {
+                periodsSummaryHtml = `
+                    <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+                        <span style="font-size:0.78rem; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.periods_str)}</span>
+                        <button type="button" class="btn btn-secondary-sm" onclick="openDebtorDetailModal(${idx}, 'periods')" style="padding:2px 8px; font-size:0.7rem;">
+                            <i data-lucide="eye" style="width:11px;height:11px;"></i> Ver detalle
+                        </button>
+                    </div>`;
+            }
+
+            // Compact summary + "Ver detalle" button for Detalle Cargos Extras
+            const chargesArr = Array.isArray(r.unpaid_charges) ? r.unpaid_charges : [];
             let chargesDetailHtml = '<span class="text-muted">-</span>';
-            if (r.unpaid_charges && r.unpaid_charges.length > 0) {
-                chargesDetailHtml = r.unpaid_charges.map(ch => `<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); display: inline-block; margin: 2px 0; font-size: 0.74rem;">${ch}</span>`).join('<br/>');
+            if (chargesArr.length > 0) {
+                const firstC = escapeHtml(String(chargesArr[0]));
+                const extraC = chargesArr.length - 1;
+                const summaryC = extraC > 0 ? `${firstC} <span style="color:var(--text-muted);">(+${extraC} más)</span>` : firstC;
+                chargesDetailHtml = `
+                    <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+                        <span class="badge" style="background: rgba(245, 158, 11, 0.14); color: #b45309; border: 1px solid rgba(245, 158, 11, 0.3); font-size: 0.72rem; text-align:left; white-space:normal;">${summaryC}</span>
+                        <button type="button" class="btn btn-secondary-sm" onclick="openDebtorDetailModal(${idx}, 'charges')" style="padding:2px 8px; font-size:0.7rem;">
+                            <i data-lucide="eye" style="width:11px;height:11px;"></i> Ver detalle
+                        </button>
+                    </div>`;
             } else if (r.charges_str && r.charges_str !== '-') {
-                chargesDetailHtml = `<span style="color: #fbbf24; font-size: 0.8rem;">${r.charges_str}</span>`;
+                chargesDetailHtml = `
+                    <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+                        <span style="color: #b45309; font-size: 0.78rem; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.charges_str)}</span>
+                        <button type="button" class="btn btn-secondary-sm" onclick="openDebtorDetailModal(${idx}, 'charges')" style="padding:2px 8px; font-size:0.7rem;">
+                            <i data-lucide="eye" style="width:11px;height:11px;"></i> Ver detalle
+                        </button>
+                    </div>`;
             }
 
             html += `
                 <tr class="report-row">
                     <td><strong>Depto ${r.unit}</strong></td>
                     <td><b>${r.owner || '-'}</b></td>
-                    <td>${r.tenant ? '<span style="color: #94a3b8;">' + r.tenant + '</span>' : '<span style="color: #64748b;">-</span>'}</td>
-                    <td style="max-width: 220px; font-size: 0.8rem;">${r.periods_str || '-'}</td>
+                    <td>${r.tenant ? '<span style="color: var(--text-secondary);">' + r.tenant + '</span>' : '<span class="text-muted">-</span>'}</td>
+                    <td style="max-width: 220px;">${periodsSummaryHtml}</td>
                     <td style="text-align: right;">$${alic.toFixed(2)}</td>
                     <td style="text-align: right;">$${multas.toFixed(2)}</td>
                     <td style="text-align: right;">$${extras.toFixed(2)}</td>
-                    <td style="max-width: 260px;">${chargesDetailHtml}</td>
-                    <td style="text-align: right; font-weight: 700; color: ${total > 0.01 ? '#fb7185' : '#34d399'};">$${total.toFixed(2)}</td>
+                    <td style="max-width: 240px;">${chargesDetailHtml}</td>
+                    <td style="text-align: right; font-weight: 700; color: ${total > 0.01 ? '#dc2626' : '#059669'};">$${total.toFixed(2)}</td>
                     <td style="text-align: center;">${morosityBadge}</td>
                 </tr>
             `;
@@ -7010,6 +7206,144 @@ async function triggerImmediateBackup() {
         showToast("Error de conexión al generar respaldo.", "error");
     }
 }
+
+function openDebtorDetailModal(recordIdx, focusSection = 'all') {
+    const records = window.lastDebtorsReportRecords || [];
+    const r = records[recordIdx];
+    if (!r) {
+        showToast("No se encontró el detalle del deudor.", "warning");
+        return;
+    }
+
+    const currency = (typeof settingsData !== 'undefined' && settingsData && settingsData.currency) ? settingsData.currency : '$';
+    const titleEl = document.getElementById('modal-debtor-detail-title');
+    const summaryEl = document.getElementById('modal-debtor-detail-summary');
+    const bodyEl = document.getElementById('modal-debtor-detail-body');
+
+    if (titleEl) {
+        titleEl.textContent = `Detalle de Deuda — Unidad ${r.unit}`;
+    }
+
+    const alic = parseFloat(r.aliquots_debt || 0);
+    const multas = parseFloat(r.late_fees || 0);
+    const extras = parseFloat(r.charges_debt || 0);
+    const total = parseFloat(r.total_debt || (alic + multas + extras));
+
+    if (summaryEl) {
+        summaryEl.innerHTML = `
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem;">
+                <div><strong>Propietario:</strong><br>${escapeHtml(r.owner || '-')}</div>
+                <div><strong>Alícuotas:</strong><br>${currency}${alic.toFixed(2)}</div>
+                <div><strong>Multas:</strong><br>${currency}${multas.toFixed(2)}</div>
+                <div><strong>Cargos Extras:</strong><br>${currency}${extras.toFixed(2)}</div>
+                <div><strong>Total Deuda:</strong><br><span style="color:var(--danger); font-weight:700;">${currency}${total.toFixed(2)}</span></div>
+            </div>
+        `;
+    }
+
+    const periods = Array.isArray(r.unpaid_periods) ? r.unpaid_periods : [];
+    const charges = Array.isArray(r.unpaid_charges) ? r.unpaid_charges : [];
+
+    const renderList = (items, emptyText) => {
+        if (!items.length) {
+            return `<p class="text-muted" style="margin:0.25rem 0 0;">${emptyText}</p>`;
+        }
+        return `<ul style="margin:0.5rem 0 0; padding-left:1.25rem; display:flex; flex-direction:column; gap:0.35rem;">
+            ${items.map(item => `<li>${escapeHtml(String(item))}</li>`).join('')}
+        </ul>`;
+    };
+
+    const periodsSection = `
+        <div style="margin-bottom:1rem; padding:0.75rem; border:1px solid var(--border); border-radius:var(--radius-md); ${focusSection === 'periods' ? 'background:rgba(59,130,246,0.05); border-color:var(--primary);' : ''}">
+            <h4 style="margin:0; font-size:0.9rem;">Meses / Períodos Pendientes (${periods.length})</h4>
+            ${renderList(periods, 'Sin alícuotas pendientes.')}
+        </div>
+    `;
+
+    const chargesSection = `
+        <div style="padding:0.75rem; border:1px solid var(--border); border-radius:var(--radius-md); ${focusSection === 'charges' ? 'background:rgba(59,130,246,0.05); border-color:var(--primary);' : ''}">
+            <h4 style="margin:0; font-size:0.9rem;">Cargos Extras y Multas (${charges.length})</h4>
+            ${renderList(charges, 'Sin cargos adicionales ni multas pendientes.')}
+        </div>
+    `;
+
+    if (bodyEl) {
+        bodyEl.innerHTML = focusSection === 'charges'
+            ? chargesSection + periodsSection
+            : periodsSection + chargesSection;
+    }
+
+    openModal('modal-debtor-detail');
+}
+
+function openReceiptDeliveryModal(aliquotId) {
+    const a = (typeof aliquotsData !== 'undefined' && Array.isArray(aliquotsData))
+        ? aliquotsData.find(item => String(item.id) === String(aliquotId))
+        : null;
+
+    if (!a) {
+        showToast("No se encontró el registro de la alícuota.", "warning");
+        return;
+    }
+
+    const titleEl = document.getElementById('modal-delivery-status-title');
+    const summaryEl = document.getElementById('modal-delivery-status-summary');
+    const tbody = document.querySelector('#table-delivery-status-logs tbody');
+    const resendBtn = document.getElementById('btn-delivery-modal-resend');
+
+    if (titleEl) {
+        titleEl.textContent = `Estado de Envío — Unidad ${a.unit} (${a.month} ${a.year})`;
+    }
+
+    const logs = Array.isArray(a.receipt_delivery_logs) ? a.receipt_delivery_logs : [];
+    const sentCount = logs.filter(l => String(l.status || '').toLowerCase() === 'enviado').length;
+
+    if (summaryEl) {
+        const statusBadge = a.receipt_sent
+            ? `<span class="badge badge-paid">Enviado (${sentCount})</span>`
+            : `<span class="badge" style="background: rgba(148,163,184,0.18); color: var(--text-muted);">No enviado</span>`;
+        summaryEl.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+                <div><strong>Propietario:</strong> ${escapeHtml(a.owner || '-')} | <strong>Estado Alícuota:</strong> ${escapeHtml(a.status || '-')}</div>
+                <div><strong>Envío de Recibo:</strong> ${statusBadge}</div>
+            </div>
+        `;
+    }
+
+    if (tbody) {
+        if (!logs.length) {
+            tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:1rem;">No hay registros de envío de recibo para esta alícuota.</td></tr>`;
+        } else {
+            tbody.innerHTML = logs.map(log => {
+                const isOk = String(log.status || '').toLowerCase() === 'enviado';
+                const badgeClass = isOk ? 'badge-paid' : 'badge-pending';
+                return `
+                    <tr>
+                        <td>${escapeHtml(log.timestamp || '-')}</td>
+                        <td>${escapeHtml(log.channel || '-')}</td>
+                        <td>${escapeHtml(log.destination || log.recipient || '-')}</td>
+                        <td><span class="badge ${badgeClass}">${escapeHtml(log.status || '-')}</span></td>
+                        <td style="font-size:0.78rem;">${escapeHtml(log.details || '-')}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+    }
+
+    if (resendBtn) {
+        resendBtn.style.display = a.status === 'Pagado' ? 'inline-flex' : 'none';
+        resendBtn.onclick = async () => {
+            closeModal('modal-receipt-delivery-status');
+            await resendReceipt(a.id, 'aliquot');
+        };
+    }
+
+    openModal('modal-receipt-delivery-status');
+}
+
+window.openDebtorDetailModal = openDebtorDetailModal;
+window.openReceiptDeliveryModal = openReceiptDeliveryModal;
+
 
 
 

@@ -164,3 +164,104 @@ def test_update_aliquot_payment_date_removes_late_fee_and_fine(client, test_sm):
         test_sm.delete_unit(unit_id)
 
 
+def test_consolidated_receipt_for_shared_reference(client, test_sm):
+    from routers.aliquots import _build_consolidated_receipt_data
+
+    unit_id = "TEST-CONSOL-901"
+    test_sm.add_or_update_unit(
+        unit_id=unit_id,
+        owner="Consolidated Owner",
+        phone1="0991112222",
+        email1="consol@pytest.com",
+        aliquot_base=25.0,
+    )
+    try:
+        al1 = test_sm.emit_aliquot_individual(unit=unit_id, month="Enero", year=2026, amount=25.0)
+        al2 = test_sm.emit_aliquot_individual(unit=unit_id, month="Febrero", year=2026, amount=25.0)
+        test_sm.update_aliquot_status(
+            al1["id"], "Pagado", payment_date="2026-01-10", reference="REF-SHARED-901", late_fee=0.0
+        )
+        test_sm.update_aliquot_status(
+            al2["id"], "Pagado", payment_date="2026-01-10", reference="REF-SHARED-901", late_fee=0.0
+        )
+
+        charge = test_sm.add_additional_charge(
+            unit=unit_id,
+            type="Cargo Extra",
+            description="Tarjeta acceso",
+            amount=10.0,
+            issue_date="2026-01-10",
+        )
+        test_sm.reconcile_additional_charge(
+            charge["id"],
+            reference="REF-SHARED-901",
+            payment_date="2026-01-10",
+            amount=10.0,
+        )
+
+        receipt_data = _build_consolidated_receipt_data(test_sm, unit_id, "REF-SHARED-901", al1, "aliquot")
+        assert receipt_data is not None
+        assert float(receipt_data.get("amount", 0.0)) == pytest.approx(25.0)
+        assert float(receipt_data.get("abono_deuda", 0.0)) == pytest.approx(10.0)
+        adv = receipt_data.get("advance_aliquots") or []
+        assert len(adv) == 1
+        assert adv[0]["month"] == "Febrero"
+        assert float(adv[0]["amount"]) == pytest.approx(25.0)
+        total_consolidated = (
+            float(receipt_data["amount"])
+            + float(receipt_data["abono_deuda"])
+            + sum(float(x["amount"]) for x in adv)
+        )
+        assert total_consolidated == pytest.approx(60.0)
+
+        res = client.get(f"/api/receipts/aliquot/{al1['id']}/pdf")
+        assert res.status_code == 200
+        assert "application/pdf" in res.headers.get("content-type", "")
+        assert res.content.startswith(b"%PDF")
+    finally:
+        test_sm.delete_unit(unit_id)
+
+
+def test_aliquots_with_details_includes_receipt_delivery_logs(test_sm):
+    unit_id = "TEST-LOG-902"
+    test_sm.add_or_update_unit(
+        unit_id=unit_id,
+        owner="Delivery Log Owner",
+        phone1="0993334444",
+        email1="logs@pytest.com",
+        aliquot_base=25.0,
+    )
+    try:
+        al = test_sm.emit_aliquot_individual(unit=unit_id, month="Marzo", year=2026, amount=25.0)
+        test_sm.update_aliquot_status(
+            al["id"], "Pagado", payment_date="2026-03-05", reference="REF-LOG-902", late_fee=0.0
+        )
+
+        before = [a for a in test_sm.get_aliquots_with_details() if a["id"] == al["id"]]
+        assert len(before) == 1
+        assert before[0]["receipt_sent"] is False
+        assert before[0]["receipt_delivery_logs"] == []
+
+        test_sm.data.setdefault("notification_logs", []).append({
+            "id": "LOG-TEST-902",
+            "timestamp": "2026-03-05 10:00:00",
+            "unit": unit_id,
+            "recipient": "Delivery Log Owner",
+            "channel": "Email",
+            "destination": "logs@pytest.com",
+            "subject": "Recibo de Pago",
+            "status": "Enviado",
+            "mode": "Manual",
+            "details": f"Recibo {al['id']} Ref REF-LOG-902 Marzo 2026",
+        })
+
+        after = [a for a in test_sm.get_aliquots_with_details() if a["id"] == al["id"]]
+        assert len(after) == 1
+        assert after[0]["receipt_sent"] is True
+        assert len(after[0]["receipt_delivery_logs"]) == 1
+        assert after[0]["receipt_delivery_logs"][0]["channel"] == "Email"
+    finally:
+        test_sm.delete_unit(unit_id)
+
+
+

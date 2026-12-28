@@ -1097,10 +1097,18 @@ class SheetsManager:
             if "id" in u:
                 unit_map[u["id"]] = u
 
+        # Index notification logs by unit for fast receipt delivery status lookup
+        logs_by_unit = {}
+        for log in self.data.get("notification_logs", []):
+            u_key = str(log.get("unit", "")).strip()
+            if u_key:
+                logs_by_unit.setdefault(u_key, []).append(log)
+
         enhanced_aliquots = []
         for a in self.data["aliquots"]:
             item = a.copy()
-            unit_info = unit_map.get(str(a.get("unit")), unit_map.get(a.get("unit"), {}))
+            u_key = str(a.get("unit", "")).strip()
+            unit_info = unit_map.get(u_key, unit_map.get(a.get("unit"), {}))
             item["owner"] = a.get("owner_name") or unit_info.get("owner", "Desconocido")
             item["tenant"] = a.get("tenant_name") or unit_info.get("tenant", "") or ""
             if item.get("status") in ["Pendiente", "Validación Manual"]:
@@ -1114,6 +1122,40 @@ class SheetsManager:
                         item.get("year"),
                         current_late_fee=stored_fee
                     )
+
+            # Match delivery logs for this aliquot (by receipt ID, reference, or period)
+            al_id = str(a.get("id", ""))
+            al_ref = str(a.get("reference", "") or "").strip()
+            al_month = str(a.get("month", "")).strip().lower()
+            al_year = str(a.get("year", "")).strip()
+            matched_logs = []
+            for log in logs_by_unit.get(u_key, []):
+                subj = str(log.get("subject", "") or "")
+                det = str(log.get("details", "") or "")
+                combined = f"{subj} {det}".lower()
+                is_receipt_log = ("recibo" in combined or "rec-al-" in combined)
+                if not is_receipt_log:
+                    continue
+                matches_id = al_id.lower() in combined
+                matches_ref = bool(al_ref) and any(
+                    r.strip().lower() in combined for r in al_ref.split(",") if r.strip()
+                )
+                matches_period = bool(al_month and al_year) and (al_month in combined and al_year in combined)
+                if matches_id or matches_ref or matches_period:
+                    matched_logs.append({
+                        "timestamp": log.get("timestamp", ""),
+                        "channel": log.get("channel", ""),
+                        "destination": log.get("destination", ""),
+                        "recipient": log.get("recipient", ""),
+                        "status": log.get("status", ""),
+                        "details": log.get("details", ""),
+                    })
+            matched_logs.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+            item["receipt_delivery_logs"] = matched_logs
+            item["receipt_sent"] = any(
+                "enviado" in str(lg.get("status", "")).lower() or "simulado" in str(lg.get("status", "")).lower()
+                for lg in matched_logs
+            )
             enhanced_aliquots.append(item)
         return enhanced_aliquots
 

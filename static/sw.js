@@ -1,10 +1,10 @@
 // CondoManager - Progressive Web App (PWA) Service Worker
-const CACHE_NAME = 'condomanager-cache-v3.9';
+const CACHE_NAME = 'condomanager-cache-v4.0';
 
 const PRECACHE_ASSETS = [
     '/',
-    '/static/styles.css?v=3.9',
-    '/static/app.js?v=3.9',
+    '/static/styles.css?v=4.0',
+    '/static/app.js?v=4.0',
     '/static/manifest.json',
     '/static/icons/icon-192.png',
     '/static/icons/icon-512.png'

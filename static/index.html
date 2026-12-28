@@ -21,7 +21,7 @@
     <!-- Chart.js -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <!-- CSS File -->
-    <link rel="stylesheet" href="/static/styles.css?v=3.9">
+    <link rel="stylesheet" href="/static/styles.css?v=4.0">
 </head>
 <body>
     <div class="app-container">
@@ -702,21 +702,33 @@
 
                     <!-- Additional charges log -->
                     <div class="table-card">
-                        <div class="table-header">
+                        <div class="table-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
                             <h3>Registro de Cargos Adicionales y Multas</h3>
+                            <div class="search-filters" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                                <div class="input-icon-group" style="min-width: 220px;">
+                                    <i data-lucide="search"></i>
+                                    <input type="text" id="search-additional-charges" placeholder="Buscar deudor, unidad, descripción..." oninput="renderAdditionalChargesTable()">
+                                </div>
+                                <select id="filter-additional-charges-status" onchange="renderAdditionalChargesTable()" style="min-width: 140px;">
+                                    <option value="">Todos los Estados</option>
+                                    <option value="Pendiente">Pendiente</option>
+                                    <option value="Pagado">Pagado</option>
+                                    <option value="Validación Manual">Validación Manual</option>
+                                </select>
+                            </div>
                         </div>
                         <div class="table-responsive">
                             <table class="table-detailed" id="table-additional-charges">
                                 <thead>
                                     <tr>
-                                        <th>ID</th>
-                                        <th>Unidad</th>
-                                        <th>Propietario</th>
-                                        <th>Tipo</th>
-                                        <th>Descripción</th>
-                                        <th>Monto</th>
-                                        <th>Emisión</th>
-                                        <th>Estado</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('id')" style="cursor:pointer;">ID ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('unit')" style="cursor:pointer;">Unidad ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('owner')" style="cursor:pointer;">Propietario ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('type')" style="cursor:pointer;">Tipo ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('description')" style="cursor:pointer;">Descripción ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('amount')" style="cursor:pointer;">Monto ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('issue_date')" style="cursor:pointer;">Emisión ↕</th>
+                                        <th class="sortable" onclick="sortAdditionalChargesTable('status')" style="cursor:pointer;">Estado ↕</th>
                                         <th>Acciones</th>
                                     </tr>
                                 </thead>
@@ -2122,7 +2134,10 @@
                         </tbody>
                     </table>
                 </div>
-                <div class="form-actions" style="display: flex; justify-content: flex-end; margin-top: 20px;">
+                <div class="form-actions" style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px;">
+                    <button type="button" class="btn btn-primary" onclick="printAbonosHistory()">
+                        <i data-lucide="printer"></i> Imprimir Historial
+                    </button>
                     <button type="button" class="btn btn-secondary" onclick="closeModal('modal-abonos-history')">Cerrar</button>
                 </div>
             </div>
@@ -2890,7 +2905,58 @@
         </div>
     </div>
 
+    <!-- Modal: Detalle Completo de Deuda (Reporte de Deudores) -->
+    <div id="modal-debtor-detail" class="modal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3 id="modal-debtor-detail-title"><i data-lucide="file-text" class="icon-sm text-primary"></i> Detalle Completo de Deuda</h3>
+                <button type="button" class="close-btn" onclick="closeModal('modal-debtor-detail')">&times;</button>
+            </div>
+            <div class="modal-body" style="padding: 10px 0;">
+                <div id="modal-debtor-detail-summary" style="background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 12px; margin-bottom: 14px;"></div>
+                <div id="modal-debtor-detail-body" style="display: flex; flex-direction: column; gap: 14px; max-height: 55vh; overflow-y: auto;"></div>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: flex-end; margin-top: 12px;">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modal-debtor-detail')">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Verificar Estado de Envío de Recibo -->
+    <div id="modal-receipt-delivery-status" class="modal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3 id="modal-delivery-status-title"><i data-lucide="mail-check" class="icon-sm text-primary"></i> Estado de Envío de Recibo</h3>
+                <button type="button" class="close-btn" onclick="closeModal('modal-receipt-delivery-status')">&times;</button>
+            </div>
+            <div class="modal-body" style="padding: 10px 0;">
+                <div id="modal-delivery-status-summary" style="background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 12px; margin-bottom: 14px;"></div>
+                <div class="table-responsive">
+                    <table class="table-detailed" id="table-delivery-status-logs">
+                        <thead>
+                            <tr>
+                                <th>Fecha / Hora</th>
+                                <th>Canal</th>
+                                <th>Destinatario</th>
+                                <th>Destino</th>
+                                <th>Estado</th>
+                                <th>Detalle</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px;">
+                <button type="button" class="btn btn-primary" id="btn-delivery-modal-resend" style="display:none;">
+                    <i data-lucide="send"></i> Enviar / Reenviar Recibo
+                </button>
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modal-receipt-delivery-status')">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
     <!-- JS File -->
-    <script src="/static/app.js?v=3.9"></script>
+    <script src="/static/app.js?v=4.0"></script>
 </body>
 </html>

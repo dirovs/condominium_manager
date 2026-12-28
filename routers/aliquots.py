@@ -490,6 +490,127 @@ def export_aliquots_csv():
         headers={"Content-Disposition": "attachment; filename=alicuotas.csv"}
     )
 
+def _build_consolidated_receipt_data(sm, unit_id: str, ref: str, primary_item: dict, item_type: str):
+    """
+    Consolidates all aliquots and additional charge abonos paid under the same
+    receipt reference for a unit into a single unified receipt payload.
+    """
+    months_order = [
+        "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+        "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+    ]
+    clean_ref = str(ref or "").strip()
+    ref_tokens = [r.strip().lower() for r in clean_ref.split(",") if r.strip()]
+
+    def _has_ref(item_ref_str: str) -> bool:
+        if not ref_tokens:
+            return False
+        item_tokens = [r.strip().lower() for r in str(item_ref_str or "").split(",") if r.strip()]
+        return any(rt in item_tokens for rt in ref_tokens)
+
+    # Collect matching aliquots in chronological order
+    matching_aliquots = []
+    if ref_tokens:
+        for a in sm.data.get("aliquots", []):
+            if str(a.get("unit")) == str(unit_id) and a.get("status") in ["Pagado", "Pendiente"]:
+                paid_val = float(a.get("paid_amount") or 0.0)
+                if (a.get("status") == "Pagado" or paid_val > 0) and _has_ref(a.get("reference", "")):
+                    matching_aliquots.append(a)
+
+    def _al_sort_key(a):
+        m = str(a.get("month", "")).capitalize()
+        m_idx = months_order.index(m) if m in months_order else 99
+        return (int(a.get("year") or 0), m_idx)
+
+    matching_aliquots.sort(key=_al_sort_key)
+
+    # Collect matching additional charge abonos under this same reference
+    abono_deuda_total = 0.0
+    charge_concepts = []
+    if ref_tokens:
+        for c in sm.data.get("additional_charges", []):
+            if str(c.get("unit")) != str(unit_id):
+                continue
+            abonos = sm.get_charge_abonos(c)
+            matched_in_abonos = [
+                ab for ab in abonos
+                if str(ab.get("reference", "")).strip().lower() in ref_tokens
+            ]
+            if matched_in_abonos:
+                sum_ab = sum(float(ab.get("amount", 0.0) or 0.0) for ab in matched_in_abonos)
+                abono_deuda_total += sum_ab
+                charge_concepts.append(f"{c.get('type', 'Cargo')}: {c.get('description', '')}")
+            elif c.get("status") == "Pagado" and _has_ref(c.get("reference", "")):
+                sum_c = float(c.get("paid_amount") or c.get("amount") or 0.0)
+                abono_deuda_total += sum_c
+                charge_concepts.append(f"{c.get('type', 'Cargo')}: {c.get('description', '')}")
+
+    if item_type == "aliquot":
+        base_al = matching_aliquots[0] if matching_aliquots else primary_item
+        concept = f"Pago de Alícuota Ordinaria - Mes: {base_al.get('month', '')} / {base_al.get('year', '')}"
+        paid_amount = float(base_al.get("paid_amount") or base_al.get("amount") or 0.0)
+        late_fee = float(base_al.get("late_fee") or 0.0)
+        adv_list = []
+        for extra_a in matching_aliquots[1:]:
+            adv_amt = float(extra_a.get("paid_amount") or extra_a.get("amount") or 0.0)
+            adv_list.append({
+                "month": extra_a.get("month", ""),
+                "year": extra_a.get("year", ""),
+                "amount": adv_amt,
+                "status": "Pagado" if extra_a.get("status") == "Pagado" else "Abono Adelantado",
+            })
+        if not adv_list:
+            adv_list = primary_item.get("advance_aliquots")
+        if abono_deuda_total <= 0:
+            abono_deuda_total = float(primary_item.get("abono_deuda", 0.0) or 0.0)
+        return {
+            "concept": concept,
+            "amount": paid_amount,
+            "late_fee": late_fee,
+            "abono_deuda": round(abono_deuda_total, 2),
+            "pago_extra": float(primary_item.get("pago_extra", 0.0) or 0.0),
+            "saldo_deuda": float(primary_item.get("saldo_deuda", 0.0) or 0.0),
+            "advance_aliquots": adv_list,
+        }
+    else:
+        # Charge receipt: if same reference also paid aliquots, consolidate them too
+        paid_amount = float(primary_item.get("paid_amount") or primary_item.get("amount") or 0.0)
+        remaining_debt = float(primary_item.get("amount", 0.0) or 0.0)
+        is_partial = (primary_item.get("status") != "Pagado" and remaining_debt > 0)
+        concept = f"{primary_item.get('type', 'Cargo')}: {primary_item.get('description', '') or primary_item.get('concept', '')}"
+        if len(matching_aliquots) > 0:
+            base_al = matching_aliquots[0]
+            al_amt = float(base_al.get("paid_amount") or base_al.get("amount") or 0.0)
+            al_fee = float(base_al.get("late_fee") or 0.0)
+            adv_list = [
+                {
+                    "month": extra_a.get("month", ""),
+                    "year": extra_a.get("year", ""),
+                    "amount": float(extra_a.get("paid_amount") or extra_a.get("amount") or 0.0),
+                    "status": "Pagado" if extra_a.get("status") == "Pagado" else "Abono Adelantado",
+                }
+                for extra_a in matching_aliquots[1:]
+            ]
+            return {
+                "concept": f"Pago de Alícuota Ordinaria - Mes: {base_al.get('month', '')} / {base_al.get('year', '')}",
+                "amount": al_amt,
+                "late_fee": al_fee,
+                "abono_deuda": round(abono_deuda_total, 2),
+                "pago_extra": 0.0,
+                "saldo_deuda": remaining_debt if is_partial else 0.0,
+                "advance_aliquots": adv_list or None,
+            }
+        return {
+            "concept": concept,
+            "amount": 0.0 if is_partial else paid_amount,
+            "late_fee": 0.0,
+            "abono_deuda": paid_amount if is_partial else 0.0,
+            "pago_extra": 0.0,
+            "saldo_deuda": remaining_debt if is_partial else 0.0,
+            "advance_aliquots": None,
+        }
+
+
 @router.get("/api/receipts/{type}/{id}/pdf")
 def get_receipt_pdf_by_type(
     type: str,
@@ -514,29 +635,27 @@ def get_receipt_pdf_by_type(
 
         receipt_no = f"REC-AL-{aliquot['id']}"
         resident_name = aliquot.get("paid_by") or sm.get_receipt_recipient_name(aliquot.get("unit"))
-        concept = f"Pago de Alícuota Ordinaria - Mes: {aliquot.get('month', '')} / {aliquot.get('year', '')}"
-        paid_amount = float(aliquot.get("paid_amount") or aliquot.get("amount") or 70.0)
-        late_fee = float(aliquot.get("late_fee") or 0.0)
         ref = aliquot.get("reference") or "Comprobante de Pago"
         pdate = aliquot.get("payment_date") or datetime.now().strftime("%Y-%m-%d")
+        cons = _build_consolidated_receipt_data(sm, str(aliquot.get("unit")), ref, aliquot, "aliquot")
 
         ReceiptProcessor.generate_receipt_pdf(
             dest_path=dest_pdf,
             receipt_no=receipt_no,
             resident_name=resident_name,
             unit=str(aliquot.get("unit")),
-            concept=concept,
-            amount=paid_amount,
-            late_fee=late_fee,
+            concept=cons["concept"],
+            amount=cons["amount"],
+            late_fee=cons["late_fee"],
             reference=ref,
             payment_date=pdate,
             condo_name=sm.config.get("condo_name"),
             condo_address=sm.config.get("condo_address"),
             condo_ruc=sm.config.get("condo_ruc"),
-            abono_deuda=float(aliquot.get("abono_deuda", 0.0) or 0.0),
-            pago_extra=float(aliquot.get("pago_extra", 0.0) or 0.0),
-            saldo_deuda=float(aliquot.get("saldo_deuda", 0.0) or 0.0),
-            advance_aliquots=aliquot.get("advance_aliquots"),
+            abono_deuda=cons["abono_deuda"],
+            pago_extra=cons["pago_extra"],
+            saldo_deuda=cons["saldo_deuda"],
+            advance_aliquots=cons["advance_aliquots"],
             sm=sm
         )
         return FileResponse(dest_pdf, media_type="application/pdf", filename=f"recibo_{aliquot['id']}.pdf")
@@ -555,28 +674,27 @@ def get_receipt_pdf_by_type(
 
         receipt_no = f"REC-AC-{charge['id']}"
         resident_name = charge.get("paid_by") or charge.get("owner_name") or sm.get_receipt_recipient_name(charge.get("unit"))
-        concept = f"{charge.get('type', 'Cargo')}: {charge.get('description', '') or charge.get('concept', '')}"
-        paid_amount = float(charge.get("paid_amount") or charge.get("amount") or 0.0)
-        remaining_debt = float(charge.get("amount", 0.0) or 0.0)
-        is_partial = (charge.get("status") != "Pagado" and remaining_debt > 0)
         ref = charge.get("reference") or "Comprobante de Pago"
         pdate = charge.get("payment_date") or datetime.now().strftime("%Y-%m-%d")
+        cons = _build_consolidated_receipt_data(sm, str(charge.get("unit")), ref, charge, "charge")
 
         ReceiptProcessor.generate_receipt_pdf(
             dest_path=dest_pdf,
             receipt_no=receipt_no,
             resident_name=resident_name,
             unit=str(charge.get("unit")),
-            concept=concept,
-            amount=0.0 if is_partial else paid_amount,
-            late_fee=0.0,
+            concept=cons["concept"],
+            amount=cons["amount"],
+            late_fee=cons["late_fee"],
             reference=ref,
             payment_date=pdate,
             condo_name=sm.config.get("condo_name"),
             condo_address=sm.config.get("condo_address"),
             condo_ruc=sm.config.get("condo_ruc"),
-            abono_deuda=paid_amount if is_partial else 0.0,
-            saldo_deuda=remaining_debt if is_partial else 0.0,
+            abono_deuda=cons["abono_deuda"],
+            pago_extra=cons["pago_extra"],
+            saldo_deuda=cons["saldo_deuda"],
+            advance_aliquots=cons["advance_aliquots"],
             sm=sm
         )
         return FileResponse(dest_pdf, media_type="application/pdf", filename=f"recibo_charge_{charge['id']}.pdf")
@@ -629,32 +747,31 @@ def resend_receipt(req: ReceiptResend):
         raise HTTPException(status_code=400, detail="Tipo de recibo no soportado.")
 
     pdf_path = os.path.join(RECEIPTS_DIR, pdf_filename)
-
-    late_fee_val = aliquot.get("late_fee", 0.0) if req.type == "aliquot" else 0.0
-    base_amount = (aliquot.get("paid_amount") or aliquot.get("amount") or 0.0) if req.type == "aliquot" else (charge.get("paid_amount") or charge.get("amount") or 0.0)
-    abono_val = float(aliquot.get("abono_deuda", 0.0) or 0.0) if req.type == "aliquot" else 0.0
-    pago_extra_val = float(aliquot.get("pago_extra", 0.0) or 0.0) if req.type == "aliquot" else 0.0
-    saldo_deuda_val = float(aliquot.get("saldo_deuda", 0.0) or 0.0) if req.type == "aliquot" else 0.0
-    advance_aliquots_val = aliquot.get("advance_aliquots") if req.type == "aliquot" else None
+    primary_item = aliquot if req.type == "aliquot" else charge
+    cons = _build_consolidated_receipt_data(sm, str(unit_id), reference, primary_item, req.type)
 
     ReceiptProcessor.generate_receipt_pdf(
         dest_path=pdf_path,
         receipt_no=receipt_no,
         resident_name=resident_name,
         unit=str(unit_id),
-        concept=concept,
-        amount=base_amount,
-        late_fee=late_fee_val,
+        concept=cons["concept"],
+        amount=cons["amount"],
+        late_fee=cons["late_fee"],
         reference=reference,
         payment_date=payment_date,
         condo_name=sm.config.get("condo_name"),
         condo_address=sm.config.get("condo_address"),
         condo_ruc=sm.config.get("condo_ruc"),
-        abono_deuda=abono_val,
-        pago_extra=pago_extra_val,
-        saldo_deuda=saldo_deuda_val,
-        advance_aliquots=advance_aliquots_val,
+        abono_deuda=cons["abono_deuda"],
+        pago_extra=cons["pago_extra"],
+        saldo_deuda=cons["saldo_deuda"],
+        advance_aliquots=cons["advance_aliquots"],
         sm=sm
+    )
+
+    total_sent_amt = cons["amount"] + cons["late_fee"] + cons["abono_deuda"] + cons["pago_extra"] + sum(
+        float(adv.get("amount", 0.0) or 0.0) for adv in (cons["advance_aliquots"] or [])
     )
 
     results = NotificationManager.send_receipt_notifications(
@@ -663,8 +780,8 @@ def resend_receipt(req: ReceiptResend):
         receipt_pdf_path=pdf_path,
         receipt_no=receipt_no,
         resident_name=resident_name,
-        concept=concept,
-        amount=amount,
+        concept=cons["concept"],
+        amount=total_sent_amt if total_sent_amt > 0 else amount,
         payment_date=payment_date,
         reference=reference
     )
